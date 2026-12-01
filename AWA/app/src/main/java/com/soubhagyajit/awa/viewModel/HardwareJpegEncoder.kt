@@ -2,6 +2,7 @@ package com.soubhagyajit.awa.viewModel
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.util.Log
 
@@ -58,6 +59,44 @@ class HardwareJpegEncoder private constructor(
         }
 
         /**
+         * Opens an encoder for [MIME].
+         *
+         * createEncoderByType() only searches the regular codec list and reports
+         * NAME_NOT_FOUND when nothing matches, even on devices that do expose a
+         * JPEG encoder under a name. Fall back to scanning every codec and
+         * creating one by name before concluding the device has none.
+         */
+        private fun openJpegEncoder(): MediaCodec? {
+            try {
+                return MediaCodec.createEncoderByType(MIME)
+            } catch (e: Exception) {
+                Log.i(TAG, "createEncoderByType($MIME) failed: ${e.message}")
+            }
+            val candidates = runCatching {
+                MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+                    .filter { it.isEncoder && it.supportedTypes.any { t -> t.equals(MIME, true) } }
+                    .map { it.name }
+            }.getOrDefault(emptyList())
+            for (name in candidates) {
+                runCatching { MediaCodec.createByCodecName(name) }.getOrNull()?.let {
+                    Log.i(TAG, "Opened JPEG encoder by name: $name")
+                    return it
+                }
+            }
+            return null
+        }
+
+        /** Compact inventory of what this device can encode, for the status panel. */
+        private fun describeEncoders(): String = runCatching {
+            val encoders = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+                .filter { it.isEncoder }
+            val jpeg = encoders.count { info ->
+                info.supportedTypes.any { it.contains("jpeg", true) }
+            }
+            "${encoders.size} encoders, $jpeg jpeg"
+        }.getOrDefault("unknown")
+
+        /**
          * Returns null when this device has no JPEG encoder we know how to feed.
          * The caller then keeps using the software encoder.
          *
@@ -73,13 +112,17 @@ class HardwareJpegEncoder private constructor(
 
             // A codec that fails configure() is left unusable, so every attempt
             // needs its own instance.
+            val probe = openJpegEncoder()
+            if (probe == null) {
+                return fail("no jpeg encoder (${describeEncoders()})")
+            }
             val formats: IntArray = try {
-                val probe = MediaCodec.createEncoderByType(MIME)
                 val advertised = probe.codecInfo.getCapabilitiesForType(MIME).colorFormats
                 probe.release()
                 advertised
             } catch (e: Exception) {
-                return fail("no codec: ${e.message ?: e.javaClass.simpleName}")
+                runCatching { probe.release() }
+                return fail("no capabilities: ${e.message ?: e.javaClass.simpleName}")
             }
 
             val candidates = buildList {
