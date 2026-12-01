@@ -53,7 +53,9 @@ object VideoStreamServer {
         // limit.
         val mobile_capture_fps: Float? = null,
         // Average milliseconds spent per frame on NV21 conversion + JPEG encode.
-        val mobile_encode_ms: Float? = null
+        val mobile_encode_ms: Float? = null,
+        // "hw" when the SoC JPEG block is encoding, "sw" when it fell back.
+        val mobile_encoder: String? = null
     )
 
     @Serializable

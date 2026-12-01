@@ -163,6 +163,12 @@ class CameraViewModel : ViewModel() {
     // Scratch rows for the NV21 conversion, grown on demand (analyzer thread only).
     private var uvScratchU = ByteArray(0)
     private var uvScratchV = ByteArray(0)
+    // MediaCodec JPEG encoder; null while unused or when the device has none.
+    // Only touched on the analyzer thread, except for release().
+    private var hardwareJpeg: HardwareJpegEncoder? = null
+    private var hardwareJpegUnsupported = false
+    // Which encoder produced the current frames, for the status panel.
+    @Volatile private var usingHardwareJpeg = false
     private var cpuSampleTotal: Long? = null
     private var cpuSampleBusy: Long? = null
 
@@ -461,7 +467,9 @@ class CameraViewModel : ViewModel() {
                 mobile_frame_bytes = if (_streamMode.value == StreamMode.MJPEG)
                     lastJpegBytes.takeIf { it > 0 } else null,
                 mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps else null,
-                mobile_encode_ms = if (_streamMode.value == StreamMode.MJPEG) measuredEncodeMs else null
+                mobile_encode_ms = if (_streamMode.value == StreamMode.MJPEG) measuredEncodeMs else null,
+                mobile_encoder = if (_streamMode.value == StreamMode.MJPEG)
+                    if (usingHardwareJpeg) "hw" else "sw" else null
             )
             }
         }
@@ -1126,23 +1134,13 @@ class CameraViewModel : ViewModel() {
                             if (jpegViewerCount.get() > 0) {
                                 try {
                                     val jpegQuality = _settings.value.jpegQuality
-                                    val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-                                    // Reuse one stream: reset() keeps the grown buffer, so a
-                                    // steady 40-60 fps no longer re-allocates and re-copies
-                                    // the whole JPEG every single frame.
-                                    val out = jpegStream
-                                        ?: ByteArrayOutputStream(width * height / 4).also { jpegStream = it }
-                                    out.reset()
-                                    yuvImage.compressToJpeg(
-                                        Rect(0, 0, width, height),
-                                        jpegQuality,
-                                        out
-                                    )
-                                    val jpegBytes = out.toByteArray()
-                                    lastJpegBytes = jpegBytes.size
-                                    currentFrame = jpegBytes
-                                    VideoStreamServer.latestFrame = jpegBytes
-                                    VideoStreamServer.notifyFrameAvailable()
+                                    val jpegBytes = encodeJpeg(nv21, width, height, jpegQuality)
+                                    if (jpegBytes != null) {
+                                        lastJpegBytes = jpegBytes.size
+                                        currentFrame = jpegBytes
+                                        VideoStreamServer.latestFrame = jpegBytes
+                                        VideoStreamServer.notifyFrameAvailable()
+                                    }
                                 } catch (e: Exception) {
                                     Log.e("AWA", "JPEG compression failed", e)
                                 }
@@ -1252,7 +1250,14 @@ class CameraViewModel : ViewModel() {
         cameraProvider = null
         currentFrame = null
         mjpegCamera = null
+        releaseHardwareJpeg()
         VideoStreamServer.latestFrame = null
+    }
+
+    private fun releaseHardwareJpeg() {
+        hardwareJpeg?.release()
+        hardwareJpeg = null
+        hardwareJpegUnsupported = false
     }
 
     /**
@@ -1285,6 +1290,47 @@ class CameraViewModel : ViewModel() {
         nextFrameDeadlineNs =
             if (nowNs - deadline > interval) nowNs + interval else deadline + interval
         return true
+    }
+
+    /**
+     * Encodes one NV21 frame as JPEG, preferring the SoC's JPEG block.
+     *
+     * The software path costs ~19 ms for 720p and ~44 ms for 1080p, which is
+     * what limited MJPEG to ~52 and ~22 fps; the hardware path does the same
+     * work in a couple of milliseconds. If the device has no usable encoder, or
+     * it fails at any point, this falls back to the software path permanently
+     * for the current binding so behaviour never regresses.
+     */
+    private fun encodeJpeg(nv21: ByteArray, width: Int, height: Int, quality: Int): ByteArray? {
+        if (hardwareJpeg == null && !hardwareJpegUnsupported) {
+            hardwareJpeg = HardwareJpegEncoder.create(width, height, quality)
+            if (hardwareJpeg == null) hardwareJpegUnsupported = true
+        }
+
+        val hardware = hardwareJpeg
+        if (hardware != null) {
+            val encoded = hardware.encode(nv21, quality)
+            if (encoded != null) {
+                usingHardwareJpeg = true
+                return encoded
+            }
+            // A working JPEG block answers in a couple of milliseconds, so a
+            // miss here means this instance is not viable. Drop it and encode
+            // this frame in software rather than lose the frame.
+            Log.i("AWA", "Hardware JPEG encoder failed; back to software")
+            hardware.release()
+            hardwareJpeg = null
+            hardwareJpegUnsupported = true
+        }
+
+        usingHardwareJpeg = false
+        val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+        // Reuse one stream: reset() keeps the grown buffer, so a steady
+        // 40-60 fps no longer re-allocates and re-copies the whole JPEG.
+        val out = jpegStream ?: ByteArrayOutputStream(width * height / 4).also { jpegStream = it }
+        out.reset()
+        yuvImage.compressToJpeg(Rect(0, 0, width, height), quality, out)
+        return out.toByteArray()
     }
 
     private fun imageProxyToNv21(image: androidx.camera.core.ImageProxy): ByteArray {
