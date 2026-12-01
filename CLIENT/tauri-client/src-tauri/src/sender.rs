@@ -589,8 +589,16 @@ fn open_rtsp_stream(
 
     opts.set("rtsp_transport", "tcp");
 
-    // FIX 3: 3-second socket timeout (in microseconds) so FFmpeg breaks out on drop
-    opts.set("stimeout", "2000000");
+    // Bound the handshake and every later read, in microseconds.
+    //
+    // FFmpeg 7 renamed the RTSP socket timeout from stimeout to timeout, so the
+    // old stimeout below was silently ignored by this build and a stalled
+    // handshake kept avformat_open_input blocked forever. The sender thread then
+    // never joined, SENDER_STOPPING stayed set, and every subsequent connect was
+    // refused with "previous phone feed is still stopping" until the app was
+    // restarted. rw_timeout covers the AVIO layer as well.
+    opts.set("timeout", "2000000");
+    opts.set("rw_timeout", "2000000");
 
     let ictx = ff::format::input_with_dictionary(url, opts)?;
 
