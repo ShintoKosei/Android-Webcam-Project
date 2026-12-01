@@ -18,11 +18,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.MotionEvent
 import android.view.View
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
@@ -143,6 +145,8 @@ class CameraViewModel : ViewModel() {
     private var analyzerWindowStart = System.nanoTime()
     // nanoTime of the last frame we actually processed, used to enforce targetFps.
     private var lastAnalyzedNs = 0L
+    // Set once the camera rejects an AE target range, so we stop asking for it.
+    private var fpsRangeUnsupported = false
     @Volatile private var measuredMjpegFps: Float? = null
     private var cpuSampleTotal: Long? = null
     private var cpuSampleBusy: Long? = null
@@ -989,6 +993,7 @@ class CameraViewModel : ViewModel() {
 
     // --- MJPEG (CameraX) pipeline ---
 
+    @OptIn(ExperimentalCamera2Interop::class)
     private fun bindCamera() {
         val ctx = appContext ?: return
         val owner = lifecycleOwner ?: return
@@ -1041,6 +1046,41 @@ class CameraViewModel : ViewModel() {
             // throttling there would still run the camera at full speed. Dropping
             // frames before the NV21 conversion and JPEG encode is what actually
             // saves CPU, heat and bandwidth.
+            //
+            // Gating can only lower the rate, though. Above 30 fps the sensor
+            // itself has to be asked to run faster, otherwise it stays on its
+            // 30 fps default and "60 fps" just means "forward all 30". CameraX
+            // exposes no direct API for that, so set the Camera2 AE range.
+            if (s.targetFps > 30 && !fpsRangeUnsupported) {
+                // Only ask for a rate the camera actually advertises: an
+                // unsupported AE range can leave the session running while
+                // delivering nothing at all.
+                val advertised = runCatching {
+                    cameraSelector.filter(provider.getAvailableCameraInfos())
+                        .firstOrNull()
+                        ?.let { Camera2CameraInfo.from(it) }
+                        ?.getCameraCharacteristic(
+                            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+                        )
+                }.getOrNull()
+                val fastest = advertised?.maxByOrNull { it.upper }
+                if (fastest != null && fastest.upper >= s.targetFps) {
+                    try {
+                        Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                            Range(fastest.upper, fastest.upper),
+                        )
+                    } catch (e: Exception) {
+                        Log.w("AWA", "Could not request ${s.targetFps} fps from the camera", e)
+                    }
+                } else {
+                    Log.i(
+                        "AWA",
+                        "Camera tops out at ${fastest?.upper ?: 30} fps; ${s.targetFps} fps is capped there"
+                    )
+                }
+            }
+
             val imageAnalysis = analysisBuilder
                 .build()
                 .also {
@@ -1117,7 +1157,24 @@ class CameraViewModel : ViewModel() {
                 }
 
             provider.unbindAll()
-            val camera = provider.bindToLifecycle(owner, cameraSelector, previewUseCase, imageAnalysis)
+            val camera = try {
+                provider.bindToLifecycle(owner, cameraSelector, previewUseCase, imageAnalysis)
+            } catch (e: Exception) {
+                // The selected resolution may not support the requested rate at
+                // all (e.g. 1080p on a 720p60 sensor). Rebind without the hint
+                // rather than leaving the user with a dead camera.
+                if (!fpsRangeUnsupported && s.targetFps > 30) {
+                    fpsRangeUnsupported = true
+                    Log.w(
+                        "AWA",
+                        "Camera refused ${s.targetFps} fps at ${activeRes.label}; rebinding at its default rate",
+                        e
+                    )
+                    bindCamera()
+                    return
+                }
+                throw e
+            }
             mjpegCamera = camera
             Log.d(
                 "AWA",
@@ -1450,6 +1507,8 @@ class CameraViewModel : ViewModel() {
             return
         }
         _settings.value = _settings.value.copy(resolution = res)
+        // A different resolution has different supported frame rates.
+        fpsRangeUnsupported = false
         when (_streamMode.value) {
             StreamMode.MJPEG -> {
                 if (cameraProvider != null) bindCamera()
@@ -1482,9 +1541,12 @@ class CameraViewModel : ViewModel() {
         val clamped = if (fps <= 0) 0 else fps.coerceIn(1, 120)
         if (_settings.value.targetFps == clamped) return
         _settings.value = _settings.value.copy(targetFps = clamped)
+        // Anything above 30 fps has to be requested when the use cases are bound,
+        // so the camera is rebound. Clearing the flag re-tests whether the camera
+        // accepts the new range.
+        fpsRangeUnsupported = false
         when (_streamMode.value) {
-            // The MJPEG analyzer reads targetFps on every frame, so no rebind.
-            StreamMode.MJPEG -> Unit
+            StreamMode.MJPEG -> if (cameraProvider != null) bindCamera()
             // RootEncoder bakes the rate into prepareVideo, so the stream must restart.
             StreamMode.H264_RTSP -> if (rtspCamera != null) restartRtspCamera("frame rate changed to $clamped")
         }

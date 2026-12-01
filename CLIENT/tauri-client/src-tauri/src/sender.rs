@@ -59,15 +59,18 @@ pub fn target_fps() -> u32 {
 struct FpsGate {
     next: Option<Instant>,
     fps: u32,
+    /// Rate to use while the user has not picked a cap (0 = unlimited).
+    fallback_fps: u32,
 }
 
 impl FpsGate {
-    fn new() -> Self {
-        Self { next: None, fps: 0 }
+    fn new(fallback_fps: u32) -> Self {
+        Self { next: None, fps: 0, fallback_fps }
     }
 
     fn allow(&mut self) -> bool {
-        let fps = TARGET_FPS.load(Ordering::Relaxed);
+        let configured = TARGET_FPS.load(Ordering::Relaxed);
+        let fps = if configured > 0 { configured } else { self.fallback_fps };
         // Changing the cap invalidates a deadline computed for the old one.
         if fps != self.fps {
             self.fps = fps;
@@ -327,14 +330,15 @@ fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame>
     let (tx, rx) = sync_channel::<UiFrame>(1);
 
     thread::spawn(move || {
-        let mut last_emit = Instant::now();
+        // Same ceiling as the MJPEG path: follow the user's cap, default 60.
+        let mut preview_gate = FpsGate::new(60);
 
         while let Ok(frame) = rx.recv() {
             if !PREVIEW_ENABLED.load(Ordering::Acquire) {
                 continue;
             }
 
-            if last_emit.elapsed() < Duration::from_millis(66) {
+            if !preview_gate.allow() {
                 continue;
             }
 
@@ -351,7 +355,6 @@ fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame>
                 {
                     let jpeg = jpeg_bytes.into_inner();
                     send_preview_frame(&channel, &jpeg);
-                    last_emit = Instant::now();
                 }
             }
         }
@@ -438,8 +441,12 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
     // bounds every individual wait instead: Stop is noticed within ~500 ms and
     // a feed that goes silent for several seconds ends with a reason, rather
     // than leaving this thread stuck in a read and wedging stop_sender().
-    let mut last_preview_emit = Instant::now() - Duration::from_millis(66);
-    let mut gate = FpsGate::new();
+    let mut gate = FpsGate::new(0);
+    // The preview gets its own ceiling. Drawing it costs a JPEG decode plus a
+    // canvas blit in the WebView, so it does not need to track every frame the
+    // phone can produce - but the old hardcoded 66 ms cap (~15 fps) made a 60 fps
+    // stream look broken. Follow the user's cap, defaulting to 60.
+    let mut preview_gate = FpsGate::new(60);
 
     let end = tauri::async_runtime::block_on(mjpeg::run_session(
         &url,
@@ -457,11 +464,11 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
                 push_frame(IncomingFrame::Jpeg(jpeg.clone()));
             }
 
-            // Keep the preview rate bounded; the acknowledgement also ensures
-            // at most one full-size frame is in flight to the WebView.
-            if last_preview_emit.elapsed() >= Duration::from_millis(66) {
+            // The acknowledgement in preview.jsx already keeps at most one
+            // full-size frame in flight to the WebView, so this only has to stop
+            // the queue being fed faster than the UI can draw.
+            if preview_gate.allow() {
                 send_preview_frame(&on_frame, &jpeg);
-                last_preview_emit = Instant::now();
             }
         },
     ));
@@ -630,7 +637,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
     let mut sws_ctx: Option<ff::software::scaling::Context> = None;
-    let mut gate = FpsGate::new();
+    let mut gate = FpsGate::new(0);
     let ui_tx = spawn_ui_encoder(on_frame);
 
     'reconnect: while SENDER_RUNNING.load(Ordering::Relaxed) {
