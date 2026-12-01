@@ -1163,17 +1163,18 @@ class CameraViewModel : ViewModel() {
                 // The selected resolution may not support the requested rate at
                 // all (e.g. 1080p on a 720p60 sensor). Rebind without the hint
                 // rather than leaving the user with a dead camera.
-                if (!fpsRangeUnsupported && s.targetFps > 30) {
-                    fpsRangeUnsupported = true
-                    Log.w(
-                        "AWA",
-                        "Camera refused ${s.targetFps} fps at ${activeRes.label}; rebinding at its default rate",
-                        e
-                    )
-                    bindCamera()
-                    return
-                }
-                throw e
+                if (fpsRangeUnsupported || s.targetFps <= 30) throw e
+                fpsRangeUnsupported = true
+                Log.w(
+                    "AWA",
+                    "Camera refused ${s.targetFps} fps at ${activeRes.label}; rebinding at its default rate",
+                    e
+                )
+                null
+            }
+            if (camera == null) {
+                bindCamera()
+                return
             }
             mjpegCamera = camera
             Log.d(
