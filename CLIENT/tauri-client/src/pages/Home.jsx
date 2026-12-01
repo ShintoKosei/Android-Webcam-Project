@@ -7,8 +7,11 @@ import { listen } from "@tauri-apps/api/event";
 import { load } from "@tauri-apps/plugin-store";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import Preview from "../components/preview";
+import { useI18n } from "../i18n";
 
 function Home() {
+  const { t, language, setLanguage } = useI18n();
+
   //app-version
   const [appVersion, setAppVersion] = useState("");
 
@@ -25,6 +28,8 @@ function Home() {
   const [rtspPort, setRtspPort] = useState("8554");
   const [serverURL, setServerURL] = useState(`http://${phoneIP}:${httpPort}`);
   const [syncInterval, setSyncInterval] = useState(3000);
+  // Upper bound on frames forwarded to the virtual camera; 0 follows the phone.
+  const [frameRate, setFrameRate] = useState(0);
 
   // connection states and indicators
   const [toast, setToast] = useState({
@@ -32,8 +37,11 @@ function Home() {
     isError: false,
     visible: false,
   });
+  // Status text is kept as a translation key (plus optional variables) so a
+  // language switch also retranslates whatever the app is currently showing.
   const [status, setStatus] = useState({
-    message: "Ready to connect.",
+    key: "status.ready",
+    vars: null,
     state: "idle",
   });
   const [isConnected, setIsConnected] = useState(false);
@@ -56,7 +64,7 @@ function Home() {
   });
 
   // UI states
-  const [connectButtonText, setConnectButtonText] = useState("Connect");
+  const [connectButtonText, setConnectButtonText] = useState("common.connect");
   const [connectButtonDisable, setConnectButtonDisable] = useState(false);
 
   //devices
@@ -111,6 +119,9 @@ function Home() {
     return channel;
   };
   const syncSettingsInterval = useRef(null);
+  // Only pull the phone's frame-rate cap once per connection: the poll below
+  // runs every few seconds and would otherwise fight the local dropdown.
+  const fpsSyncedRef = useRef(false);
   const syncFeaturesInterval = useRef(null);
   const debounceRef = useRef(null);
   const settingsStore = useRef(null);
@@ -163,7 +174,7 @@ function Home() {
   useEffect(() => {
     invoke("init_cam", { on: true, height: 720, width: 1280 }).catch((error) => {
       console.error("Failed to initialize virtual camera:", error);
-      updateStatus("Virtual camera failed to start", "error");
+      updateStatus("status.vcFailed", "error");
     });
   }, []);
 
@@ -179,6 +190,10 @@ function Home() {
         }
         const savedShowStats = await store.get("showStats");
         if (typeof savedShowStats === "boolean") setShowStats(savedShowStats);
+        const savedFrameRate = await store.get("frameRate");
+        if (typeof savedFrameRate === "number" && savedFrameRate >= 0) {
+          setFrameRate(savedFrameRate);
+        }
         const savedMode = await store.get("connectionMode");
         const savedIP = await store.get("phoneIP");
         const lastWifiDevice = await store.get("lastWifiDevice");
@@ -243,6 +258,22 @@ function Home() {
         .catch((e) => console.error("Could not save stats visibility setting:", e));
     }
   }, [showStats, preferencesLoaded]);
+
+  // The cap lives in Rust so it applies to whichever sender session is
+  // running and can change mid-stream without restarting the feed.
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    invoke("set_target_fps", { fps: frameRate }).catch((e) =>
+      console.error("set_target_fps failed:", e),
+    );
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("frameRate", frameRate)
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save frame rate setting:", e));
+    }
+  }, [frameRate, preferencesLoaded]);
 
   useEffect(() => {
     let unlisten;
@@ -446,11 +477,11 @@ function Home() {
 
           if (wanted && senderRetryCountRef.current >= 3) {
             senderRetryBlockedRef.current = true;
-            updateStatus("Phone feed stopped after repeated disconnects. Reconnect the phone to retry.", "error");
+            updateStatus("status.feedStopped", "error");
           } else if (wanted) {
             const retryDelay = senderRetryCountRef.current === 1 ? 1200 : 4000;
             senderRetryAtRef.current = now + retryDelay;
-            updateStatus("Phone feed interrupted; retrying…", "error");
+            updateStatus("status.feedInterrupted", "error");
           }
         } else if (!feedActiveRef.current && nativeFeedRunning) {
           feedActiveRef.current = true;
@@ -503,7 +534,7 @@ function Home() {
             feedActiveRef.current = true;
             setFeedActive(true);
             senderStartedAtRef.current = Date.now();
-            updateStatus(previewActive ? "Connecting to phone preview…" : "Connecting phone feed to virtual camera…", "idle");
+            updateStatus(previewActive ? "status.connectingPreview" : "status.connectingFeed", "idle");
           } else {
             logDiagnostic("sender-stop-request", {
               previewActive,
@@ -513,7 +544,7 @@ function Home() {
             await invoke("stop_sender");
             feedActiveRef.current = false;
             setFeedActive(false);
-            if (isConnected) updateStatus("Connected · waiting for camera use", "idle");
+            if (isConnected) updateStatus("status.connectedWaiting", "idle");
           }
         } finally {
           feedTransitionRef.current = false;
@@ -553,16 +584,18 @@ function Home() {
     senderRetryAtRef.current = 0;
     setVc(!i);
     await invoke("set_cam_active", { active: !i });
-    updateStatus(i ? "Virtual camera stopped" : "Virtual camera started", i ? "idle" : "active");
+    updateStatus(i ? "status.vcStopped" : "status.vcStarted", i ? "idle" : "active");
   };
 
   const showToast = (message, isError = false) => {
+    // An empty message means "stay quiet" (used by the frame-rate slider).
+    if (!message) return;
     setToast({ message, isError, visible: true });
     setTimeout(() => setToast((t) => ({ ...t, visible: false })), 3000);
   };
 
-  const updateStatus = (message, state = "idle") => {
-    setStatus({ message, state });
+  const updateStatus = (key, state = "idle", vars = null) => {
+    setStatus({ key, vars, state });
   };
 
   const handleToggle = () => {
@@ -659,14 +692,15 @@ function Home() {
       }
     } catch (error) {
       setWifiDeviceState((current) => ({ ...current, [device.ip]: "error" }));
-      showToast(`Could not confirm ${device.ip}: ${error.message || error}`, true);
+      showToast(t("connection.confirmFailed", { ip: device.ip, error: error.message || error }), true);
     }
   };
 
   const handleConnect = async () => {
     setConnectButtonDisable(true);
-    setConnectButtonText("Connecting...");
-    updateStatus("Querying device features...", "idle");
+    setConnectButtonText("common.connecting");
+    updateStatus("status.querying", "idle");
+    fpsSyncedRef.current = false;
 
     try {
       await waitForSenderShutdown();
@@ -706,9 +740,9 @@ function Home() {
       setIsConnected(true);
       setShowControls(true);
       setConnectButtonDisable(false);
-      setConnectButtonText("Disconnect");
+      setConnectButtonText("common.disconnect");
       setModeIndicator("streaming");
-      updateStatus("Connected · waiting for camera use", "idle");
+      updateStatus("status.connectedWaiting", "idle");
       startPreviewWindow();
       activityBaseRef.current = `http://${phoneIP}:${features.server_port || Number(httpPort) || 8080}`;
       activityClientIdRef.current = globalThis.crypto?.randomUUID?.()
@@ -728,20 +762,21 @@ function Home() {
         setWifiDeviceState((current) => ({ ...current, [phoneIP]: "error" }));
       }
       await handleDisconnect();
-      updateStatus("Connection failed. Check the phone and network, then rescan or try the IP again.", "error");
+      updateStatus("status.connectFailed", "error");
     }
   };
 
   const handleDisconnect = async () => {
     phoneDisconnectingRef.current = true;
     setIsConnected(false);
+    fpsSyncedRef.current = false;
     await stopActivityPolling();
     logDiagnostic("phone-disconnect-requested", {
       virtualCameraEnabled: vc,
       senderBelievedRunning: feedActiveRef.current,
     });
     setConnectButtonDisable(true);
-    setConnectButtonText("Connect");
+    setConnectButtonText("common.connect");
     setShowControls(false);
 
     streamConfigRef.current = null;
@@ -769,14 +804,14 @@ function Home() {
     try {
       await invoke("stop_sender");
       await waitForSenderShutdown();
-      updateStatus("Disconnected", "idle");
+      updateStatus("status.disconnected", "idle");
     } catch (error) {
       // waitForSenderShutdown throws if the old feed won't stop. Still show
       // the app as disconnected and re-enable the button; Connect waits for
       // the sender again before starting a new session.
       console.error("Phone feed did not shut down cleanly:", error);
       logDiagnostic("sender-shutdown-failed", { error: String(error) });
-      updateStatus("Disconnected (previous feed still closing)", "idle");
+      updateStatus("status.disconnectedClosing", "idle");
     } finally {
       setConnectButtonDisable(false);
     }
@@ -912,7 +947,7 @@ function Home() {
       }
     } catch (err) {
       console.error("Failed to fetch features:", err);
-      showToast("Could not load device features", true);
+      showToast(t("toast.featuresFailed"), true);
     }
   };
 
@@ -927,6 +962,12 @@ function Home() {
       const settings = await response.json();
       setDeviceSettings(settings);
       setCamera(settings.camera);
+      // Adopt the cap the phone is already using, so both sides start in sync.
+      // Older app builds omit the field and keep whatever this client had.
+      if (!fpsSyncedRef.current && typeof settings.fps === "number") {
+        fpsSyncedRef.current = true;
+        setFrameRate(settings.fps);
+      }
     } catch (err) {
       console.error("Failed to fetch settings:", err);
     }
@@ -934,7 +975,7 @@ function Home() {
 
   const sendControl = async (
     query,
-    msg = "Command Send",
+    msg = null,
     type,
     value = null,
   ) => {
@@ -943,12 +984,12 @@ function Home() {
     try {
       const response = await fetchUrl(`${base}/control?${query}`);
       if (response.ok) {
-        showToast(msg);
+        showToast(msg ?? t("toast.commandSent"));
       }
       // Removed initializeDeviceSync() call here to prevent duplicate interval execution
     } catch (err) {
       console.error("Control failed", err);
-      showToast("Command failed", true);
+      showToast(t("toast.commandFailed"), true);
     }
   };
 
@@ -964,20 +1005,20 @@ function Home() {
     setManualFocusValue(val);
     sendControlDebounced(
       `focus_mode=1&focus_distance=${val}`,
-      `Focus Distance: ${val}`,
+      t("toast.focusDistance", { value: val }),
     );
   };
 
   const handleExposureChange = (e) => {
     const val = e.target.value;
     setExposure((prev) => ({ ...prev, value: val }));
-    sendControlDebounced(`exposure_index=${val}`, `Exposure: ${val}`);
+    sendControlDebounced(`exposure_index=${val}`, t("toast.exposure", { value: val }));
   };
 
   const handleZoomChange = (e) => {
     const val = Number(e.target.value);
     setDeviceSettings((prev) => ({ ...prev, zoom: val }));
-    sendControlDebounced(`zoom=${val}`, `Zoom: ${val.toFixed(1)}x`);
+    sendControlDebounced(`zoom=${val}`, t("toast.zoom", { value: val.toFixed(1) }));
   };
 
   const openAndroidAppPage = (event) => {
@@ -1004,7 +1045,7 @@ function Home() {
     setCamera(newValue ? "front" : "back");
     sendControl(
       `camera=${newValue ? "front" : "back"}`,
-      `Camera: ${newValue ? "Front" : "Back"}`,
+      t("toast.camera", { value: t(newValue ? "toast.front" : "toast.back") }),
       "camera",
       newValue,
     );
@@ -1085,33 +1126,60 @@ function Home() {
       ? "—"
       : `${Number(value).toFixed(digits)}${unit}`;
 
+  const statusStateLabel =
+    {
+      idle: t("status.stateIdle"),
+      active: t("status.stateActive"),
+      error: t("status.stateError"),
+      standby: t("status.stateStandby"),
+      streaming: t("status.stateStreaming"),
+    }[status.state] ?? status.state;
+
+  const decoderLabel =
+    decoderMode === "hardware"
+      ? t("decoder.hardware")
+      : decoderMode === "software"
+        ? t("decoder.software")
+        : t("decoder.decoding");
+
   return (
     <>
       <div className="flex h-screen bg-slate-950 text-slate-200">
         {/* Sidebar */}
         <aside className="w-80 glass border-r border-slate-800 p-6 flex flex-col gap-6 z-10 overflow-y-auto">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 bg-brand-500 rounded-xl flex items-center justify-center shadow-lg shadow-brand-500/20">
-              <svg
-                className="w-6 h-6 text-white"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"
-                />
-              </svg>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="w-10 h-10 bg-brand-500 rounded-xl flex items-center justify-center shadow-lg shadow-brand-500/20">
+                <svg
+                  className="w-6 h-6 text-white"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2"
+                    d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"
+                  />
+                </svg>
+              </div>
+              <h1 className="text-xl font-bold tracking-tight text-white">
+                AWC{" "}
+                <span className="text-[10px] font-medium px-2 py-0.5 bg-slate-800 rounded-full text-slate-400 align-middle ml-1">
+                  v{appVersion}
+                </span>
+              </h1>
             </div>
-            <h1 className="text-xl font-bold tracking-tight text-white">
-              AWC{" "}
-              <span className="text-[10px] font-medium px-2 py-0.5 bg-slate-800 rounded-full text-slate-400 align-middle ml-1">
-                v{appVersion}
-              </span>
-            </h1>
+            <button
+              type="button"
+              onClick={() => setLanguage(language === "zh" ? "en" : "zh")}
+              title={t("language.switchTo")}
+              aria-label={t("language.switchTo")}
+              className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/60 px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 transition-colors hover:border-brand-500/60 hover:text-white cursor-pointer"
+            >
+              {language === "zh" ? "EN" : "中文"}
+            </button>
           </div>
 
           <hr className="border-slate-800" />
@@ -1120,7 +1188,7 @@ function Home() {
             <div className="space-y-2">
 
               <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                Select Mode (USB or WIFI):
+                {t("connection.modeLabel")}
               </label>
               <select
                 value={mode}
@@ -1130,17 +1198,17 @@ function Home() {
                 id="connectionMode"
                 className="w-full bg-slate-800/50 border border-slate-700 rounded-lg p-2 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
               >
-                <option className="bg-white" value="usb">
-                  USB
+                <option className="bg-slate-900" value="usb">
+                  {t("connection.usb")}
                 </option>
-                <option className="" value="wifi">
-                  WIFI
+                <option className="bg-slate-900" value="wifi">
+                  {t("connection.wifi")}
                 </option>
               </select>
               {mode === "usb" && (
                 <>
                   <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                    Select Your Device:
+                    {t("connection.deviceLabel")}
                   </label>
                   <div className="flex gap-2 items-center">
                     <select
@@ -1152,7 +1220,7 @@ function Home() {
                     >
                       {devices.length > 0 ? (
                         <>
-                          <option value="">Select a device</option>
+                          <option value="">{t("connection.devicePlaceholder")}</option>
                           {devices.map((device) => (
                             <option key={device.id} value={device.id}>
                               {device.model}
@@ -1160,7 +1228,7 @@ function Home() {
                           ))}
                         </>
                       ) : (
-                        <option value="">No devices available</option>
+                        <option value="">{t("connection.noDevices")}</option>
                       )}
                     </select>
                     <button
@@ -1189,12 +1257,12 @@ function Home() {
                 <div className="space-y-3" id="serverURL">
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                      Devices on your network
+                      {t("connection.networkTitle")}
                     </label>
                     <button
                       type="button"
                       onClick={runWifiScan}
-                      aria-label={wifiScanning ? "Rescan AWA devices while the scan is running" : "Rescan AWA devices"}
+                      aria-label={wifiScanning ? t("connection.rescanBusyAria") : t("connection.rescanAria")}
                       aria-busy={wifiScanning}
                       className="text-xs text-brand-400 hover:text-brand-300 transition-colors cursor-pointer"
                     >
@@ -1212,7 +1280,7 @@ function Home() {
                           d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
                         />
                       </svg>
-                      Rescan
+                      {t("common.rescan")}
                     </button>
                   </div>
                   {wifiDevices.length > 0 && (
@@ -1227,14 +1295,18 @@ function Home() {
                             key={device.ip}
                             onClick={() => handleWifiDeviceSelect(device)}
                             disabled={unavailable || checking}
-                            aria-label={`${device.name || "AWA device"}, ${device.ip}, ${String(device.protocol || "MJPEG").toUpperCase()}${unavailable ? ", unavailable" : checking ? ", checking connection" : state === "ready" ? ", connection confirmed" : ""}`}
+                            aria-label={t("connection.deviceAria", {
+                              name: device.name || "AWA device",
+                              ip: device.ip,
+                              protocol: String(device.protocol || "MJPEG").toUpperCase(),
+                            })}
                             className={`flex w-full items-center justify-between rounded-md border px-2.5 py-2 text-left transition-colors ${unavailable ? "border-red-500/40 bg-red-500/5 text-red-200 cursor-not-allowed" : state === "ready" ? "border-emerald-500/30 bg-emerald-500/5 hover:bg-emerald-500/10 cursor-pointer" : "border-transparent hover:bg-slate-800 cursor-pointer"} ${phoneIP === device.ip && !unavailable ? "ring-1 ring-emerald-500/40" : ""} ${checking ? "cursor-not-allowed opacity-70" : ""}`}
                           >
                             <span className="min-w-0 text-left">
                               <span className="block truncate text-xs font-medium">{device.name || "AWA device"}</span>
                               <span className={`block text-[11px] ${unavailable ? "text-red-300" : state === "ready" ? "text-emerald-300" : "text-slate-400"}`}>
                                 {device.ip}:{device.port}
-                                {checking ? " · Checking…" : unavailable ? " · Connection failed" : state === "ready" ? " · Ready" : ""}
+                                {checking ? ` · ${t("common.checking")}` : unavailable ? ` · ${t("common.failed")}` : state === "ready" ? ` · ${t("common.ready")}` : ""}
                               </span>
                             </span>
                             <span className={`ml-2 shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold ${unavailable ? "bg-red-500/15 text-red-300" : state === "ready" ? "bg-emerald-500/15 text-emerald-300" : "bg-brand-500/15 text-brand-300"}`}>
@@ -1246,7 +1318,7 @@ function Home() {
                     </div>
                   )}
                   {wifiScanning && (
-                    <p className="text-xs text-slate-400">Scanning local network…</p>
+                    <p className="text-xs text-slate-400">{t("connection.scanning")}</p>
                   )}
                   {!wifiScanning && wifiDevices.length === 0 && (
                     <p
@@ -1254,26 +1326,26 @@ function Home() {
                       aria-live={wifiScanError ? "assertive" : "polite"}
                       className={`rounded-lg border p-2.5 text-xs leading-relaxed ${wifiScanError ? "border-red-500/40 bg-red-500/5 text-red-200" : "border-slate-800 bg-slate-900/50 text-slate-400"}`}
                     >
-                      No devices found. mDNS may be blocked by Windows Firewall or your Wi-Fi router; allow local network discovery or connect both devices to the same non-guest network. You can still enter the phone’s IP below.
+                      {t("connection.noDevicesFound")}
                       {wifiScanError ? <span className="mt-1 block font-medium text-red-300">{wifiScanError}</span> : null}
                     </p>
                   )}
                   <div className="flex items-end gap-2">
                     <div className="min-w-0 flex-1">
-                      <label htmlFor="phoneIP" className="mb-1 block text-[11px] font-medium text-slate-400">Manual IP address</label>
+                      <label htmlFor="phoneIP" className="mb-1 block text-[11px] font-medium text-slate-400">{t("connection.manualIp")}</label>
                       <input
                         type="text"
                         id="phoneIP"
                         value={phoneIP}
                         onChange={(e) => setPhoneIP(e.target.value)}
-                        placeholder="e.g. 192.168.43.1"
+                        placeholder={t("connection.manualIpPlaceholder")}
                         autoComplete="off"
                         className="w-full bg-slate-800/50 border border-slate-700 rounded-lg px-3 py-2.5 text-sm focus:ring-2 focus:ring-brand-500 outline-none transition-all"
                       />
                     </div>
                     <div className="w-24 shrink-0">
                       <label htmlFor="port" className="mb-1 block text-[11px] text-slate-400">
-                        {streamProtocol === "rtsp" ? "RTSP port" : "HTTP port"}
+                        {streamProtocol === "rtsp" ? t("connection.rtspPort") : t("connection.httpPort")}
                       </label>
                       <input
                         type="number"
@@ -1321,7 +1393,7 @@ function Home() {
                 disabled={connectButtonDisable}
                 className={`w-full ${connectButtonDisable ? "bg-slate-500 hover:bg-slate-600 cursor-not-allowed text-white" : isConnected ? "bg-red-500/10 hover:bg-red-500/20 border border-red-500/20 text-red-400 cursor-pointer" : "bg-brand-500 hover:bg-brand-600 text-white cursor-pointer"} font-semibold py-2.5 rounded-lg transition-all active:scale-95 flex items-center justify-center gap-2`}
               >
-                <span id="toggleConnectBtnText">{connectButtonText}</span>
+                <span id="toggleConnectBtnText">{t(connectButtonText)}</span>
               </button>
             </div>
           </div>
@@ -1334,7 +1406,7 @@ function Home() {
             >
               <div className="flex items-center justify-between">
                 <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                  Camera Controls
+                  {t("controls.title")}
                 </label>
                 <button
                   onClick={fetchSettings}
@@ -1353,7 +1425,7 @@ function Home() {
                       d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
                     />
                   </svg>
-                  Sync
+                  {t("common.sync")}
                 </button>
               </div>
               <div className="flex">
@@ -1361,24 +1433,24 @@ function Home() {
                   onClick={handleSwitchCamera}
                   className="w-full border border-slate-700 hover:border-brand-500/50 hover:bg-brand-500/10 text-slate-300 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2 m-1"
                 >
-                  {camera === "front" ? "Switch to Back" : "Switch to Front"}
+                  {camera === "front" ? t("controls.switchToBack") : t("controls.switchToFront")}
                 </button>
 
                 <button
                   onClick={handleFlash}
                   className="w-full border border-slate-700 hover:border-brand-500/50 hover:bg-brand-500/10 text-slate-300 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2 m-1"
                 >
-                  {isFlashOn ? "Turn off Flash" : "Turn on Flash"}
+                  {isFlashOn ? t("controls.flashOff") : t("controls.flashOn")}
                 </button>
               </div>
 
               <div className="space-y-1.5">
                 <div className="flex justify-between items-center">
                   <span className="text-[10px] text-slate-400 font-bold uppercase">
-                    Resolution
+                    {t("controls.resolution")}
                   </span>
                   <span className="text-[9px] text-brand-400 font-mono">
-                    {deviceSettings?.resolution_str || "Loading..."}
+                    {deviceSettings?.resolution_str || t("common.loading")}
                   </span>
                 </div>
                 <select
@@ -1386,7 +1458,7 @@ function Home() {
                   onChange={(e) =>
                     sendControl(
                       `resolution_str=${encodeURIComponent(e.target.value)}`,
-                      `Resolution: ${e.target.value}`,
+                      t("toast.resolution", { value: e.target.value }),
                       "resolution",
                       `${e.target.value}`,
                     )
@@ -1401,10 +1473,43 @@ function Home() {
                 </select>
               </div>
 
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">
+                    {t("controls.frameRate")}
+                  </span>
+                  <span className="text-[9px] text-brand-400 font-mono">
+                    {frameRate === 0 ? t("common.auto") : `${frameRate} fps`}
+                  </span>
+                </div>
+                <select
+                  value={frameRate}
+                  onChange={(e) => {
+                    const fps = Number(e.target.value);
+                    setFrameRate(fps);
+                    // Send the same cap to the phone, so it stops capturing and
+                    // encoding frames this client would only throw away.
+                    if (isConnected) sendControl(`fps=${fps}`, "");
+                  }}
+                  aria-label={t("controls.frameRate")}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-300 outline-none focus:ring-1 focus:ring-brand-500"
+                >
+                  <option value={0}>{t("common.auto")}</option>
+                  {[60, 30, 25, 20, 15, 10, 5].map((fps) => (
+                    <option key={fps} value={fps}>
+                      {fps} fps
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[9px] leading-relaxed text-slate-500">
+                  {t("controls.frameRateAutoHint")}
+                </p>
+              </div>
+
               <div className="space-y-2">
                 <div className="flex justify-between items-center">
                   <span className="text-[10px] text-slate-400 font-bold uppercase">
-                    Focus Mode
+                    {t("controls.focusMode")}
                   </span>
                   <select
                     value={focusMode}
@@ -1412,21 +1517,23 @@ function Home() {
                       setFocusMode(e.target.value);
                       sendControl(
                         `focus_mode=${e.target.value}`,
-                        `Focus Mode: ${e.target.value === "0" ? "AUTO" : "MANUAL"}`,
+                        t("toast.focusMode", {
+                          value: t(e.target.value === "0" ? "controls.auto" : "controls.manual"),
+                        }),
                         "focusMode",
                       );
                     }}
                     className="bg-transparent text-[10px] text-brand-400 font-bold outline-none cursor-pointer"
                   >
                     <option value="0" className="bg-slate-900">
-                      AUTO
+                      {t("controls.auto")}
                     </option>
                     <option
                       value="1"
                       className="bg-slate-900"
                       disabled={!manualFocus}
                     >
-                      MANUAL
+                      {t("controls.manual")}
                     </option>
                   </select>
                 </div>
@@ -1434,14 +1541,14 @@ function Home() {
                   className={`text-[9px] ${manualFocus ? "text-emerald-400" : "text-red-400"}`}
                 >
                   {manualFocus
-                    ? "Manual focus supported"
-                    : "Fixed focus camera"}
+                    ? t("controls.manualSupported")
+                    : t("controls.fixedFocus")}
                 </p>
                 {focusMode === "1" && (
                   <div className="space-y-1">
                     <div className="flex justify-between items-center mb-1">
                       <span className="text-[9px] text-slate-400">
-                        Distance
+                        {t("controls.distance")}
                       </span>
                       <span className="text-[9px] text-brand-400 font-mono">
                         {manualFocusValue}
@@ -1468,8 +1575,8 @@ function Home() {
                       className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500"
                     />
                     <div className="flex justify-between text-[8px] text-slate-400 uppercase">
-                      <span>Macro</span>
-                      <span>Infinity</span>
+                      <span>{t("controls.macro")}</span>
+                      <span>{t("controls.infinity")}</span>
                     </div>
                   </div>
                 )}
@@ -1478,7 +1585,7 @@ function Home() {
               <div className="space-y-2 pt-2 border-t border-slate-800/50">
                 <div className="flex justify-between items-center mb-1">
                   <span className="text-[10px] text-slate-400 font-bold uppercase">
-                    Zoom
+                    {t("controls.zoom")}
                   </span>
                   <span className="text-[9px] text-brand-400 font-mono">
                     {Number(deviceSettings.zoom ?? 1).toFixed(1)}x
@@ -1509,7 +1616,7 @@ function Home() {
                     isDraggingZoom.current = false;
                   }}
                   className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500 disabled:opacity-30 disabled:cursor-not-allowed"
-                  aria-label="Zoom"
+                  aria-label={t("controls.zoomAria")}
                 />
                 <div className="flex justify-between text-[8px] text-slate-400 uppercase">
                   <span>{deviceFeatures?.zoom_min ?? "—"}x</span>
@@ -1520,7 +1627,7 @@ function Home() {
               <div className="space-y-2 pt-2 border-t border-slate-800/50">
                 <div className="flex justify-between items-center mb-1">
                   <span className="text-[10px] text-slate-400 font-bold uppercase">
-                    Exposure
+                    {t("controls.exposure")}
                   </span>
                   <span className="text-[9px] text-brand-400 font-mono">
                     {exposure.value}
@@ -1548,8 +1655,8 @@ function Home() {
                   className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500 disabled:opacity-30 disabled:cursor-not-allowed"
                 />
                 <div className="flex justify-between text-[8px] text-slate-400 uppercase">
-                  <span>Darker</span>
-                  <span>Brighter</span>
+                  <span>{t("controls.darker")}</span>
+                  <span>{t("controls.brighter")}</span>
                 </div>
               </div>
             </fieldset>
@@ -1557,7 +1664,7 @@ function Home() {
 
           <div className="space-y-3 pt-2 border-t border-slate-800">
             <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-              Tools
+              {t("tools.title")}
             </label>
             <div className="grid grid-cols-2 gap-2 pt-2">
               <button
@@ -1565,14 +1672,14 @@ function Home() {
                 aria-pressed={flipH}
                 className={`w-full border ${flipH ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700"} text-slate-300 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2`}
               >
-                Flip Horizontal
+                {t("tools.flipHorizontal")}
               </button>
               <button
                 onClick={() => setFlipV((active) => !active)}
                 aria-pressed={flipV}
                 className={`w-full border ${flipV ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700"} text-slate-300 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2`}
               >
-                Flip Vertical
+                {t("tools.flipVertical")}
               </button>
             </div>
 
@@ -1584,7 +1691,7 @@ function Home() {
               }}
               className={`w-full border  ${!vc && "hover:border-emerald-500/50"} ${vc ? "border-red-500" : "border-slate-700"} ${vc && "hover:bg-red-500/10"} ${!vc && "hover:bg-emerald-500/10"}   text-slate-300 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2 disabled:opacity-30`}
             >
-              {!vc ? "Start Virtual Cam" : "Stop"}
+              {!vc ? t("tools.startVirtualCam") : t("tools.stopVirtualCam")}
             </button>
 
 
@@ -1592,25 +1699,25 @@ function Home() {
 
           <div className="mt-auto p-4 bg-slate-900/80 rounded-xl border border-slate-800/50 shrink-0">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-xs text-slate-400">Status</span>
+              <span className="text-xs text-slate-400">{t("stats.title")}</span>
               <div className="flex items-center gap-2">
                 {streamProtocol === "rtsp" && decoderMode !== "none" && (
                   <span
                     role="status"
-                    aria-label={`Video decoder: ${decoderMode}`}
-                    title={`RTSP ${decoderMode} decoding`}
+                    aria-label={t("decoder.aria", { mode: decoderLabel })}
+                    title={t("decoder.title", { mode: decoderLabel })}
                     className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${decoderMode === "hardware" ? "bg-cyan-500/15 text-cyan-300" : decoderMode === "software" ? "bg-amber-500/15 text-amber-300" : "bg-slate-700 text-slate-300"}`}
                   >
-                    {decoderMode === "hardware" ? "HW decode" : decoderMode === "software" ? "SW decode" : "Decoding"}
+                    {decoderLabel}
                   </span>
                 )}
                 <span
                   id="modeIndicator"
                   role="status"
-                  aria-label={`Connection state: ${status.state}`}
+                  aria-label={t("status.connectionAria", { state: statusStateLabel })}
                   className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${status.state === "error" ? "bg-red-500/15 text-red-300" : status.state === "active" || isConnected ? "bg-emerald-500/15 text-emerald-300" : "bg-slate-700 text-slate-300"}`}
                 >
-                  {status.state}
+                  {statusStateLabel}
                 </span>
               </div>
             </div>
@@ -1620,29 +1727,29 @@ function Home() {
               aria-live={status.state === "error" ? "assertive" : "polite"}
               className={`text-sm font-medium italic ${status.state === "error" ? "text-red-400" : ""} ${status.state === "active" || isConnected ? "text-emerald-400" : ""} ${status.state === "idle" && !isConnected ? "text-brand-500" : ""}`}
             >
-              {status.message}
+              {t(status.key, status.vars)}
             </div>
             {isConnected && showStats && (
               <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-800 pt-3 text-[11px]">
-                <div className="col-span-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Live stats</div>
+                <div className="col-span-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">{t("stats.live")}</div>
                 <div className="space-y-1">
-                  <div className="font-semibold text-slate-300 flex justify-between">Phone <span className="flex" ><svg aria-label={stats.mobile_is_charging ? "Charging" : "Not charging"} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
+                  <div className="font-semibold text-slate-300 flex justify-between">{t("stats.phone")} <span className="flex" ><svg aria-label={stats.mobile_is_charging ? t("stats.charging") : t("stats.notCharging")} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
                     <rect x="1" y="2" width="22" height="12" rx="2" stroke="currentColor" strokeWidth="1.5" />
                     <rect x="3" y="4" width={`${Math.max(0, Math.min(100, Number(stats.mobile_battery_level_percent) || 0)) * 0.18}`} height="8" rx="1" fill={stats.mobile_is_charging ? "#34d399" : "currentColor"} />
                     <path d="M24.5 5.5v5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                     {stats.mobile_is_charging && <path d="m12 3.5-3 5h2.5l-.5 4 4-5.5h-2.7L14 3.5z" fill="#020617" />}
                   </svg>{formatStat(stats.mobile_battery_level_percent, "%", 0)}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Battery temp</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Send</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.cpu")}</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.batteryTemp")}</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.fps")}</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.send")}</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
                 </div>
                 <div className="space-y-1">
-                  <div className="font-semibold text-slate-300">Client</div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">CPU</span><span>{formatStat(stats.client_cpu_percent, "%")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Temp</span><span>{formatStat(stats.client_temperature_c, "°C")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">FPS</span><span>{formatStat(stats.client_fps, " fps")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">Receive</span><span>{formatStat(stats.client_rx_mbps, " Mbps")}</span></div>
+                  <div className="font-semibold text-slate-300">{t("stats.client")}</div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.cpu")}</span><span>{formatStat(stats.client_cpu_percent, "%")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.temp")}</span><span>{formatStat(stats.client_temperature_c, "°C")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.fps")}</span><span>{formatStat(stats.client_fps, " fps")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.receive")}</span><span>{formatStat(stats.client_rx_mbps, " Mbps")}</span></div>
                 </div>
               </div>
             )}
@@ -1663,38 +1770,38 @@ function Home() {
             >
               <section>
                 <p className="text-xs font-semibold uppercase tracking-[0.2em] text-brand-400">
-                  Get started
+                  {t("guide.eyebrow")}
                 </p>
                 <h2 className="mt-2 text-2xl font-bold text-white">
-                  Quick setup guide
+                  {t("guide.title")}
                 </h2>
                 <ol className="mt-6 space-y-5">
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-500/15 text-xs font-bold text-brand-400">1</span>
                     <div>
-                      <p className="text-sm font-semibold text-slate-200">Install AWA on your phone</p>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-400">Scan the QR code or open the Google Play link.</p>
+                      <p className="text-sm font-semibold text-slate-200">{t("guide.step1Title")}</p>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-400">{t("guide.step1Body")}</p>
                     </div>
                   </li>
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-500/15 text-xs font-bold text-brand-400">2</span>
                     <div>
-                      <p className="text-sm font-semibold text-slate-200">Open AWA</p>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-400">Allow the requested permissions when prompted.</p>
+                      <p className="text-sm font-semibold text-slate-200">{t("guide.step2Title")}</p>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-400">{t("guide.step2Body")}</p>
                     </div>
                   </li>
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-500/15 text-xs font-bold text-brand-400">3</span>
                     <div>
-                      <p className="text-sm font-semibold text-slate-200">Choose USB or Wi-Fi in this client</p>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-400">For Wi-Fi, enter the phone’s IP address shown in AWA. For USB, connect the phone by cable.</p>
+                      <p className="text-sm font-semibold text-slate-200">{t("guide.step3Title")}</p>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-400">{t("guide.step3Body")}</p>
                     </div>
                   </li>
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-500/15 text-xs font-bold text-brand-400">4</span>
                     <div>
-                      <p className="text-sm font-semibold text-slate-200">Connect</p>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-400">Select your USB device if prompted, then click Connect in the sidebar.</p>
+                      <p className="text-sm font-semibold text-slate-200">{t("guide.step4Title")}</p>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-400">{t("guide.step4Body")}</p>
                     </div>
                   </li>
                 </ol>
@@ -1704,14 +1811,14 @@ function Home() {
                 href="https://play.google.com/store/apps/details?id=com.soubhagyajit.awa"
                 onClick={openAndroidAppPage}
                 className="mx-auto flex w-36 flex-col items-center gap-3 rounded-2xl border border-slate-700 bg-slate-900/80 p-4 text-center transition-colors hover:border-brand-500/60 sm:mx-0"
-                aria-label="Open AWA on Google Play"
+                aria-label={t("guide.qrAria")}
               >
                 <img
                   src="/awa-play-store-qr.png"
-                  alt="QR code to install AWA from Google Play"
+                  alt={t("guide.qrAlt")}
                   className="h-28 w-28 rounded-lg bg-white p-1"
                 />
-                <span className="text-xs font-semibold text-brand-400">Scan to install AWA</span>
+                <span className="text-xs font-semibold text-brand-400">{t("guide.qrLabel")}</span>
               </a>
             </div>
 
@@ -1726,7 +1833,7 @@ function Home() {
                 cameraActive={vc}
                 showPreview={previewActive}
                 previewExpired={isConnected && !previewActive}
-                onFrameReceived={() => setStatus({ message: "Phone feed preview", state: "active" })}
+                onFrameReceived={() => setStatus({ key: "status.previewActive", vars: null, state: "active" })}
                 width={streamData.width}
                 height={streamData.height}
                 frameHandlerRef={previewHandlerRef}
@@ -1739,7 +1846,7 @@ function Home() {
                 onClick={handlePreviewToggle}
                 className="absolute top-5 right-5 z-10 rounded-lg border border-slate-700 bg-slate-900/90 px-3 py-2 text-xs text-slate-200 hover:border-brand-500/60"
               >
-                {previewActive ? "Preview on · 30s" : "Show Preview · 30s"}
+                {previewActive ? t("preview.showing") : t("preview.show")}
               </button>
             )}
           </div>
@@ -1755,4 +1862,5 @@ function Home() {
     </>
   );
 }
+
 export default Home;

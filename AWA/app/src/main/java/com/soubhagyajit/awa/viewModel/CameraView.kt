@@ -18,11 +18,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.MotionEvent
 import android.view.View
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
@@ -123,6 +125,8 @@ class CameraViewModel : ViewModel() {
         val exposureIndex: Int = 0,
         val exposureRange: IntRange = 0..0,
         val jpegQuality: Int = 80,
+        // Capture frame rate cap in fps; 0 = let the camera run at its default rate.
+        val targetFps: Int = 0,
         val hasFlashUnit: Boolean = false,
         val isFlashEnabled: Boolean = false,
         val zoom: Float = 1.0f,
@@ -139,6 +143,10 @@ class CameraViewModel : ViewModel() {
     private var analyzerFrames = 0
     private var analyzerBusyNs = 0L
     private var analyzerWindowStart = System.nanoTime()
+    // nanoTime of the last frame we actually processed, used to enforce targetFps.
+    private var lastAnalyzedNs = 0L
+    // Set once the camera rejects an AE target range, so we stop asking for it.
+    private var fpsRangeUnsupported = false
     @Volatile private var measuredMjpegFps: Float? = null
     private var cpuSampleTotal: Long? = null
     private var cpuSampleBusy: Long? = null
@@ -353,7 +361,8 @@ class CameraViewModel : ViewModel() {
                 zoom_max = maxZoom,
                 zoom_min = minZoom,
                 has_zoom = maxZoom > minZoom,
-                rtsp_port = if (currentMode == StreamMode.H264_RTSP) rtspPort else null
+                rtsp_port = if (currentMode == StreamMode.H264_RTSP) rtspPort else null,
+                fps = s.targetFps
             )
         }
 
@@ -378,6 +387,7 @@ class CameraViewModel : ViewModel() {
                 focus_distance = s.focusDistance*1000,
                 stream_quality = s.jpegQuality,
                 has_flash_unit = s.hasFlashUnit,
+                fps = s.targetFps,
             )
         }
 
@@ -495,6 +505,7 @@ class CameraViewModel : ViewModel() {
                     update.stream_quality?.let { value ->
                         _settings.value = _settings.value.copy(jpegQuality = value.coerceIn(10, 100))
                     }
+                    update.fps?.let { setTargetFps(it) }
                 }
                 null
             }
@@ -731,8 +742,10 @@ class CameraViewModel : ViewModel() {
             }
         })
 
+        // 0 means "camera default"; RootEncoder needs an explicit rate.
+        val rtspFps = s.targetFps.takeIf { it > 0 } ?: 30
         val videoOk = try {
-            camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, 30, rtspBitrate, 0)
+            camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, rtspFps, rtspBitrate, 0)
         } catch (e: Exception) {
             Log.e("AWA", "RTSP prepareVideo threw", e)
             false
@@ -980,6 +993,7 @@ class CameraViewModel : ViewModel() {
 
     // --- MJPEG (CameraX) pipeline ---
 
+    @OptIn(ExperimentalCamera2Interop::class)
     private fun bindCamera() {
         val ctx = appContext ?: return
         val owner = lifecycleOwner ?: return
@@ -1001,6 +1015,7 @@ class CameraViewModel : ViewModel() {
 
             val activeRes = s.resolution
             lastReportedSize = null
+            lastAnalyzedNs = 0L
             _settings.value = _settings.value.copy(activeSize = null)
 
             // Selector for ImageAnalysis (the stream that is sent to the PC)
@@ -1022,13 +1037,67 @@ class CameraViewModel : ViewModel() {
 
             val executor = cameraExecutor ?: Executors.newSingleThreadExecutor().also { cameraExecutor = it }
 
-            val imageAnalysis = ImageAnalysis.Builder()
+            val analysisBuilder = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setResolutionSelector(resSelector)
+
+            // The rate cap is enforced in the analyzer below rather than through
+            // ImageAnalysis.Builder: CameraX 1.4 has no setTargetFrameRate(), and
+            // throttling there would still run the camera at full speed. Dropping
+            // frames before the NV21 conversion and JPEG encode is what actually
+            // saves CPU, heat and bandwidth.
+            //
+            // Gating can only lower the rate, though. Above 30 fps the sensor
+            // itself has to be asked to run faster, otherwise it stays on its
+            // 30 fps default and "60 fps" just means "forward all 30". CameraX
+            // exposes no direct API for that, so set the Camera2 AE range.
+            if (s.targetFps > 30 && !fpsRangeUnsupported) {
+                // Only ask for a rate the camera actually advertises: an
+                // unsupported AE range can leave the session running while
+                // delivering nothing at all.
+                val advertised = runCatching {
+                    cameraSelector.filter(provider.getAvailableCameraInfos())
+                        .firstOrNull()
+                        ?.let { Camera2CameraInfo.from(it) }
+                        ?.getCameraCharacteristic(
+                            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+                        )
+                }.getOrNull()
+                val fastest = advertised?.maxByOrNull { it.upper }
+                if (fastest != null && fastest.upper >= s.targetFps) {
+                    try {
+                        Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                            Range(fastest.upper, fastest.upper),
+                        )
+                    } catch (e: Exception) {
+                        Log.w("AWA", "Could not request ${s.targetFps} fps from the camera", e)
+                    }
+                } else {
+                    Log.i(
+                        "AWA",
+                        "Camera tops out at ${fastest?.upper ?: 30} fps; ${s.targetFps} fps is capped there"
+                    )
+                }
+            }
+
+            val imageAnalysis = analysisBuilder
                 .build()
                 .also {
                     it.setAnalyzer(executor) { imageProxy ->
                         val frameStart = System.nanoTime()
+
+                        val cap = _settings.value.targetFps
+                        if (cap > 0) {
+                            val interval = 1_000_000_000L / cap
+                            val last = lastAnalyzedNs
+                            if (last != 0L && frameStart - last < interval) {
+                                imageProxy.close()
+                                return@setAnalyzer
+                            }
+                            lastAnalyzedNs = frameStart
+                        }
+
                         try {
                             val width = imageProxy.width
                             val height = imageProxy.height
@@ -1088,7 +1157,25 @@ class CameraViewModel : ViewModel() {
                 }
 
             provider.unbindAll()
-            val camera = provider.bindToLifecycle(owner, cameraSelector, previewUseCase, imageAnalysis)
+            val camera = try {
+                provider.bindToLifecycle(owner, cameraSelector, previewUseCase, imageAnalysis)
+            } catch (e: Exception) {
+                // The selected resolution may not support the requested rate at
+                // all (e.g. 1080p on a 720p60 sensor). Rebind without the hint
+                // rather than leaving the user with a dead camera.
+                if (fpsRangeUnsupported || s.targetFps <= 30) throw e
+                fpsRangeUnsupported = true
+                Log.w(
+                    "AWA",
+                    "Camera refused ${s.targetFps} fps at ${activeRes.label}; rebinding at its default rate",
+                    e
+                )
+                null
+            }
+            if (camera == null) {
+                bindCamera()
+                return@addListener
+            }
             mjpegCamera = camera
             Log.d(
                 "AWA",
@@ -1421,6 +1508,8 @@ class CameraViewModel : ViewModel() {
             return
         }
         _settings.value = _settings.value.copy(resolution = res)
+        // A different resolution has different supported frame rates.
+        fpsRangeUnsupported = false
         when (_streamMode.value) {
             StreamMode.MJPEG -> {
                 if (cameraProvider != null) bindCamera()
@@ -1441,6 +1530,27 @@ class CameraViewModel : ViewModel() {
 
     fun setQuality(quality: Int) {
         _settings.value = _settings.value.copy(jpegQuality = quality)
+    }
+
+    /**
+     * Caps the capture rate at the source. This is what actually lowers phone
+     * CPU/heat and network bandwidth — the desktop client can only drop frames
+     * after the phone has already captured, encoded and sent them.
+     * 0 restores the camera's own default rate.
+     */
+    fun setTargetFps(fps: Int) {
+        val clamped = if (fps <= 0) 0 else fps.coerceIn(1, 120)
+        if (_settings.value.targetFps == clamped) return
+        _settings.value = _settings.value.copy(targetFps = clamped)
+        // Anything above 30 fps has to be requested when the use cases are bound,
+        // so the camera is rebound. Clearing the flag re-tests whether the camera
+        // accepts the new range.
+        fpsRangeUnsupported = false
+        when (_streamMode.value) {
+            StreamMode.MJPEG -> if (cameraProvider != null) bindCamera()
+            // RootEncoder bakes the rate into prepareVideo, so the stream must restart.
+            StreamMode.H264_RTSP -> if (rtspCamera != null) restartRtspCamera("frame rate changed to $clamped")
+        }
     }
 
     fun setZoom(zoom: Float) {
