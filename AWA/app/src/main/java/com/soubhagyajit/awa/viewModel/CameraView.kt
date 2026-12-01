@@ -143,11 +143,24 @@ class CameraViewModel : ViewModel() {
     private var analyzerFrames = 0
     private var analyzerBusyNs = 0L
     private var analyzerWindowStart = System.nanoTime()
-    // nanoTime of the last frame we actually processed, used to enforce targetFps.
-    private var lastAnalyzedNs = 0L
+    // Frame-rate limiter state (touched only on the analyzer thread).
+    // Deadlines accumulate instead of being recomputed from the last accepted
+    // frame: with the naive "last + interval" test, a source running at exactly
+    // the cap has every other frame rejected by a few hundred microseconds of
+    // jitter, so "60 fps" quietly produced ~43.
+    private var nextFrameDeadlineNs = 0L
+    private var limiterCap = -1
     // Set once the camera rejects an AE target range, so we stop asking for it.
     private var fpsRangeUnsupported = false
     @Volatile private var measuredMjpegFps: Float? = null
+    // Reused across frames. Allocating a fresh stream per frame meant ~1 MB of
+    // array copying plus a steady stream of garbage at 40+ fps.
+    private var jpegStream: ByteArrayOutputStream? = null
+    // Size of the last encoded frame; the desktop shows it as KB/frame.
+    @Volatile private var lastJpegBytes = 0
+    // Scratch rows for the NV21 conversion, grown on demand (analyzer thread only).
+    private var uvScratchU = ByteArray(0)
+    private var uvScratchV = ByteArray(0)
     private var cpuSampleTotal: Long? = null
     private var cpuSampleBusy: Long? = null
 
@@ -432,16 +445,19 @@ class CameraViewModel : ViewModel() {
             val batteryStatus = batteryInfo?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             val isCharging = batteryStatus?.let { it == BatteryManager.BATTERY_STATUS_CHARGING }
             val rtspCameraActive = _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null
+            val configuredFps = _settings.value.targetFps.takeIf { it > 0 } ?: 30
             VideoStreamServer.StatsResponse(
                 mobile_cpu_percent = cpuPercent,
                 mobile_battery_temp_c = batteryTempC,
                 mobile_battery_level_percent = batteryLevel,
                 mobile_is_charging = isCharging,
                 mobile_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps
-                    else if (rtspCameraActive) 30f else null,
+                    else if (rtspCameraActive) configuredFps.toFloat() else null,
                 mobile_bandwidth_mbps = if (_streamMode.value == StreamMode.MJPEG)
                     VideoStreamServer.currentMjpegBandwidthMbps()
-                    else VideoStreamServer.currentRtspBandwidthMbps()
+                    else VideoStreamServer.currentRtspBandwidthMbps(),
+                mobile_frame_bytes = if (_streamMode.value == StreamMode.MJPEG)
+                    lastJpegBytes.takeIf { it > 0 } else null
             )
             }
         }
@@ -1015,7 +1031,8 @@ class CameraViewModel : ViewModel() {
 
             val activeRes = s.resolution
             lastReportedSize = null
-            lastAnalyzedNs = 0L
+            nextFrameDeadlineNs = 0L
+            limiterCap = -1
             _settings.value = _settings.value.copy(activeSize = null)
 
             // Selector for ImageAnalysis (the stream that is sent to the PC)
@@ -1087,15 +1104,9 @@ class CameraViewModel : ViewModel() {
                     it.setAnalyzer(executor) { imageProxy ->
                         val frameStart = System.nanoTime()
 
-                        val cap = _settings.value.targetFps
-                        if (cap > 0) {
-                            val interval = 1_000_000_000L / cap
-                            val last = lastAnalyzedNs
-                            if (last != 0L && frameStart - last < interval) {
-                                imageProxy.close()
-                                return@setAnalyzer
-                            }
-                            lastAnalyzedNs = frameStart
+                        if (!allowFrame(frameStart)) {
+                            imageProxy.close()
+                            return@setAnalyzer
                         }
 
                         try {
@@ -1112,13 +1123,19 @@ class CameraViewModel : ViewModel() {
                                 try {
                                     val jpegQuality = _settings.value.jpegQuality
                                     val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-                                    val out = ByteArrayOutputStream()
+                                    // Reuse one stream: reset() keeps the grown buffer, so a
+                                    // steady 40-60 fps no longer re-allocates and re-copies
+                                    // the whole JPEG every single frame.
+                                    val out = jpegStream
+                                        ?: ByteArrayOutputStream(width * height / 4).also { jpegStream = it }
+                                    out.reset()
                                     yuvImage.compressToJpeg(
                                         Rect(0, 0, width, height),
                                         jpegQuality,
                                         out
                                     )
                                     val jpegBytes = out.toByteArray()
+                                    lastJpegBytes = jpegBytes.size
                                     currentFrame = jpegBytes
                                     VideoStreamServer.latestFrame = jpegBytes
                                 } catch (e: Exception) {
@@ -1146,7 +1163,8 @@ class CameraViewModel : ViewModel() {
                                 Log.d(
                                     "AWA",
                                     "Analyzer in: ${"%.1f".format(analyzerFrames / secs)} fps, " +
-                                            "busy ${analyzerBusyNs / analyzerFrames / 1_000_000} ms/frame, size=${fw}x${fh}"
+                                            "busy ${analyzerBusyNs / analyzerFrames / 1_000_000} ms/frame, " +
+                                            "${lastJpegBytes / 1024} KB/frame, size=${fw}x${fh}"
                                 )
                                 analyzerFrames = 0
                                 analyzerBusyNs = 0L
@@ -1230,6 +1248,38 @@ class CameraViewModel : ViewModel() {
         VideoStreamServer.latestFrame = null
     }
 
+    /**
+     * Deadline-accumulator rate limiter, the same scheme the desktop client uses.
+     *
+     * Comparing against the previous accepted frame (`now - last < interval`)
+     * looks correct but quantises hard: when the camera delivers frames at
+     * exactly the cap, jitter makes the measured interval a little short on
+     * roughly every other frame, so half the frames are thrown away. 60 fps
+     * turns into ~30, and 43.6 fps in practice. Advancing a deadline by exactly
+     * one interval per accepted frame averages the jitter out instead.
+     */
+    private fun allowFrame(nowNs: Long): Boolean {
+        val cap = _settings.value.targetFps
+        if (cap != limiterCap) {
+            limiterCap = cap
+            nextFrameDeadlineNs = 0L
+        }
+        if (cap <= 0) return true
+
+        val interval = 1_000_000_000L / cap
+        val deadline = nextFrameDeadlineNs
+        if (deadline == 0L) {
+            nextFrameDeadlineNs = nowNs + interval
+            return true
+        }
+        if (nowNs < deadline) return false
+        // More than a whole interval late (stall, rebind, GC pause): resync
+        // rather than trying to catch up with a burst of frames.
+        nextFrameDeadlineNs =
+            if (nowNs - deadline > interval) nowNs + interval else deadline + interval
+        return true
+    }
+
     private fun imageProxyToNv21(image: androidx.camera.core.ImageProxy): ByteArray {
         val width = image.width
         val height = image.height
@@ -1262,11 +1312,58 @@ class CameraViewModel : ViewModel() {
         val uvHeight = height / 2
         val uvWidth = width / 2
 
+        // The old loop called ByteBuffer.get() twice per chroma sample, i.e.
+        // ~460k virtual calls for a single 720p frame (~2M at 1080p). Reading
+        // each row in one bulk copy and then interleaving inside a plain
+        // ByteArray is several times cheaper and allocates nothing per frame.
+        val rowBytes = uvWidth * uvPixelStride
+        val uRowStride = image.planes[1].rowStride
+        val vRowStride = image.planes[2].rowStride
+        val uLimit = uBuffer.limit()
+        val vLimit = vBuffer.limit()
+
+        // Anything unexpected about the layout falls back to the slow but
+        // always-correct per-sample read.
+        val fastUv = uvPixelStride in 1..2 &&
+                uRowStride >= rowBytes && vRowStride >= rowBytes &&
+                (uvHeight - 1) * uRowStride + rowBytes <= uLimit &&
+                (uvHeight - 1) * vRowStride + rowBytes <= vLimit
+
+        if (!fastUv) {
+            for (row in 0 until uvHeight) {
+                for (col in 0 until uvWidth) {
+                    val uvIndex = row * uvRowStride + col * uvPixelStride
+                    nv21[outputOffset++] = vBuffer.get(uvIndex)
+                    nv21[outputOffset++] = uBuffer.get(uvIndex)
+                }
+            }
+            return nv21
+        }
+
+        if (uvScratchU.size < rowBytes) uvScratchU = ByteArray(rowBytes)
+        if (uvScratchV.size < rowBytes) uvScratchV = ByteArray(rowBytes)
+        val uRow = uvScratchU
+        val vRow = uvScratchV
+
         for (row in 0 until uvHeight) {
-            for (col in 0 until uvWidth) {
-                val uvIndex = row * uvRowStride + col * uvPixelStride
-                nv21[outputOffset++] = vBuffer.get(uvIndex)
-                nv21[outputOffset++] = uBuffer.get(uvIndex)
+            uBuffer.position(row * uRowStride)
+            uBuffer.get(uRow, 0, rowBytes)
+            vBuffer.position(row * vRowStride)
+            vBuffer.get(vRow, 0, rowBytes)
+            if (uvPixelStride == 1) {
+                // Planar (I420): the two rows are already contiguous.
+                for (col in 0 until uvWidth) {
+                    nv21[outputOffset++] = vRow[col]
+                    nv21[outputOffset++] = uRow[col]
+                }
+            } else {
+                // Semi-planar: step over the interleaved samples.
+                var i = 0
+                for (col in 0 until uvWidth) {
+                    nv21[outputOffset++] = vRow[i]
+                    nv21[outputOffset++] = uRow[i]
+                    i += uvPixelStride
+                }
             }
         }
 

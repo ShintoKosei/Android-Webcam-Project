@@ -1104,6 +1104,7 @@ function Home() {
           mobile_is_charging: phoneStats?.mobile_is_charging ?? null,
           mobile_fps: phoneStats?.mobile_fps ?? null,
           mobile_bandwidth_mbps: phoneStats?.mobile_bandwidth_mbps ?? null,
+          mobile_frame_bytes: phoneStats?.mobile_frame_bytes ?? null,
           client_cpu_percent: clientStats?.client_cpu_percent ?? null,
           client_temperature_c: clientStats?.client_temperature_c ?? null,
           client_fps: clientStats?.client_fps ?? null,
@@ -1742,6 +1743,7 @@ function Home() {
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.cpu")}</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.batteryTemp")}</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.fps")}</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.frame")}</span><span>{stats.mobile_frame_bytes == null ? "—" : `${Math.round(Number(stats.mobile_frame_bytes) / 1024)} KB`}</span></div>
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.send")}</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
                 </div>
                 <div className="space-y-1">

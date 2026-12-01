@@ -42,7 +42,10 @@ object VideoStreamServer {
         val mobile_battery_level_percent: Int?,
         val mobile_is_charging: Boolean?,
         val mobile_fps: Float?,
-        val mobile_bandwidth_mbps: Float?
+        val mobile_bandwidth_mbps: Float?,
+        // Encoded size of the last MJPEG frame, in bytes. Makes the cost per
+        // frame visible: bandwidth / fps only stays high if the JPEG is small.
+        val mobile_frame_bytes: Int? = null
     )
 
     @Serializable

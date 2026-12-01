@@ -89,6 +89,7 @@ export default {
     cpu: "CPU",
     batteryTemp: "电池温度",
     fps: "帧率",
+    frame: "单帧",
     send: "上行",
     receive: "下行",
     temp: "温度",

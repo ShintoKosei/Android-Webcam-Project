@@ -13,14 +13,17 @@
 
 $ErrorActionPreference = "Stop"
 
-$env:VCPKG_ROOT      = "A:\tools\vcpkg"
-$env:VCPKGRS_TRIPLET = "x64-windows"
-$env:LIBCLANG_PATH   = "C:\Users\21571\.workbuddy-ai\binaries\python\envs\default\Lib\site-packages\clang\native"
-$env:Path            = "$env:USERPROFILE\.cargo\bin;$env:Path"
-
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $app  = Join-Path $root "CLIENT\tauri-client"
 $src  = Join-Path $app  "src-tauri"
+
+$env:VCPKG_ROOT      = "A:\tools\vcpkg"
+$env:VCPKGRS_TRIPLET = "x64-windows"
+$env:LIBCLANG_PATH   = "C:\Users\21571\.workbuddy-ai\binaries\python\envs\default\Lib\site-packages\clang\native"
+# The project's .bin has to be on PATH explicitly: the yarn shim shipped with
+# the WorkBuddy node distribution does not resolve project-local binaries, so
+# `yarn tauri build` fails with "'tauri' is not recognized".
+$env:Path            = "$app\node_modules\.bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 
 # tauri.conf.json lists the FFmpeg DLLs as bundle resources and resolves them
 # relative to src-tauri, so they have to sit next to tauri.conf.json first.
@@ -37,8 +40,15 @@ foreach ($dll in $dlls) {
 
 Push-Location $app
 try {
-    yarn tauri build --bundles nsis
-    if ($LASTEXITCODE -ne 0) { throw "tauri build failed with exit code $LASTEXITCODE" }
+    # tauri writes progress to stderr; with $ErrorActionPreference = "Stop" that
+    # is treated as a terminating error, so relax it for this one call and use
+    # the exit code instead.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    tauri build --bundles nsis
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $previousPreference
+    if ($exitCode -ne 0) { throw "tauri build failed with exit code $exitCode" }
 } finally {
     Pop-Location
 }
