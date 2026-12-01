@@ -154,6 +154,10 @@ class CameraViewModel : ViewModel() {
     // Set once the camera rejects an AE target range, so we stop asking for it.
     private var fpsRangeUnsupported = false
     @Volatile private var measuredMjpegFps: Float? = null
+    // Frames per second arriving from the camera, counted before the frame-rate
+    // limiter. Separates "the sensor only delivers 50" from "we only encode 50".
+    private var sourceFrames = 0
+    @Volatile private var measuredSourceFps: Float? = null
     // Rate RootEncoder actually encodes at. The configured value is a request;
     // this is the measurement, and only it can explain a shortfall.
     @Volatile private var rtspMeasuredFps: Float? = null
@@ -478,7 +482,7 @@ class CameraViewModel : ViewModel() {
                     else VideoStreamServer.currentRtspBandwidthMbps(),
                 mobile_frame_bytes = if (_streamMode.value == StreamMode.MJPEG)
                     lastJpegBytes.takeIf { it > 0 } else null,
-                mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps
+                mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredSourceFps
                     else if (rtspCameraActive) rtspMeasuredFps else null,
                 mobile_encode_ms = if (_streamMode.value == StreamMode.MJPEG) measuredEncodeMs else null,
                 mobile_encoder = if (_streamMode.value == StreamMode.MJPEG) {
@@ -1145,6 +1149,13 @@ class CameraViewModel : ViewModel() {
             lastReportedSize = null
             nextFrameDeadlineNs = 0L
             limiterCap = -1
+            sourceFrames = 0
+            analyzerFrames = 0
+            analyzerBusyNs = 0L
+            analyzerWindowStart = System.nanoTime()
+            measuredSourceFps = null
+            measuredMjpegFps = null
+            measuredEncodeMs = null
             // A MediaCodec JPEG encoder is bound to one frame size, and a
             // previous failure must not stop us retrying at a new resolution.
             releaseHardwareJpeg()
@@ -1218,6 +1229,9 @@ class CameraViewModel : ViewModel() {
                 .also {
                     it.setAnalyzer(executor) { imageProxy ->
                         val frameStart = System.nanoTime()
+                        // Counted before the limiter, so this is the rate frames
+                        // actually arrive at, not the rate we choose to keep.
+                        sourceFrames++
 
                         if (!allowFrame(frameStart)) {
                             imageProxy.close()
@@ -1265,16 +1279,19 @@ class CameraViewModel : ViewModel() {
                             if (nowNs - analyzerWindowStart >= 2_000_000_000L) {
                                 val secs = (nowNs - analyzerWindowStart) / 1e9
                                 measuredMjpegFps = (analyzerFrames / secs).toFloat()
+                                measuredSourceFps = (sourceFrames / secs).toFloat()
                                 measuredEncodeMs =
                                     (analyzerBusyNs.toFloat() / analyzerFrames / 1_000_000f)
                                 VideoStreamServer.setMobileFps(measuredMjpegFps)
                                 Log.d(
                                     "AWA",
-                                    "Analyzer in: ${"%.1f".format(analyzerFrames / secs)} fps, " +
+                                    "Analyzer in: ${"%.1f".format(sourceFrames / secs)} fps, " +
+                                            "kept ${"%.1f".format(analyzerFrames / secs)} fps, " +
                                             "busy ${analyzerBusyNs / analyzerFrames / 1_000_000} ms/frame, " +
                                             "${lastJpegBytes / 1024} KB/frame, size=${fw}x${fh}"
                                 )
                                 analyzerFrames = 0
+                                sourceFrames = 0
                                 analyzerBusyNs = 0L
                                 analyzerWindowStart = nowNs
                             }
