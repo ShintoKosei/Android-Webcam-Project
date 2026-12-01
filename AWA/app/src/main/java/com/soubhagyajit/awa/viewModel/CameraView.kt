@@ -158,6 +158,8 @@ class CameraViewModel : ViewModel() {
     private var jpegStream: ByteArrayOutputStream? = null
     // Size of the last encoded frame; the desktop shows it as KB/frame.
     @Volatile private var lastJpegBytes = 0
+    // Average cost of one analysed frame (conversion + JPEG encode).
+    @Volatile private var measuredEncodeMs: Float? = null
     // Scratch rows for the NV21 conversion, grown on demand (analyzer thread only).
     private var uvScratchU = ByteArray(0)
     private var uvScratchV = ByteArray(0)
@@ -457,7 +459,9 @@ class CameraViewModel : ViewModel() {
                     VideoStreamServer.currentMjpegBandwidthMbps()
                     else VideoStreamServer.currentRtspBandwidthMbps(),
                 mobile_frame_bytes = if (_streamMode.value == StreamMode.MJPEG)
-                    lastJpegBytes.takeIf { it > 0 } else null
+                    lastJpegBytes.takeIf { it > 0 } else null,
+                mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps else null,
+                mobile_encode_ms = if (_streamMode.value == StreamMode.MJPEG) measuredEncodeMs else null
             )
             }
         }
@@ -1138,6 +1142,7 @@ class CameraViewModel : ViewModel() {
                                     lastJpegBytes = jpegBytes.size
                                     currentFrame = jpegBytes
                                     VideoStreamServer.latestFrame = jpegBytes
+                                    VideoStreamServer.notifyFrameAvailable()
                                 } catch (e: Exception) {
                                     Log.e("AWA", "JPEG compression failed", e)
                                 }
@@ -1159,6 +1164,8 @@ class CameraViewModel : ViewModel() {
                             if (nowNs - analyzerWindowStart >= 2_000_000_000L) {
                                 val secs = (nowNs - analyzerWindowStart) / 1e9
                                 measuredMjpegFps = (analyzerFrames / secs).toFloat()
+                                measuredEncodeMs =
+                                    (analyzerBusyNs.toFloat() / analyzerFrames / 1_000_000f)
                                 VideoStreamServer.setMobileFps(measuredMjpegFps)
                                 Log.d(
                                     "AWA",

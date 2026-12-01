@@ -631,12 +631,33 @@ fn open_rtsp_stream(
     Ok((ictx, video_stream_index, decoder, active_hwaccel))
 }
 
+/// Size the preview is scaled to before it is encoded for the WebView.
+///
+/// The canvas never shows more than ~1280x720 worth of pixels, so encoding more
+/// than that is pure waste - and JPEG encoding is the single most expensive step
+/// on this path. Both sides are rounded down to an even number because sws_scale
+/// writes tightly packed BGR24 rows and the image buffer is indexed as w * h * 3.
+fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
+    const MAX_W: u32 = 1280;
+    const MAX_H: u32 = 720;
+    if width <= MAX_W && height <= MAX_H {
+        return (width, height);
+    }
+    let scale = (MAX_W as f32 / width as f32).min(MAX_H as f32 / height as f32);
+    let w = ((width as f32 * scale) as u32).max(2) & !1;
+    let h = ((height as f32 * scale) as u32).max(2) & !1;
+    (w, h)
+}
+
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
     ff::init().expect("ffmpeg init failed");
     let mut use_hw = HW_DECODE_ENABLED.load(Ordering::Relaxed)
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
-    let mut sws_ctx: Option<ff::software::scaling::Context> = None;
+    // Two conversion targets: the preview (downscaled, see preview_dimensions)
+    // and the virtual camera (must stay at the stream's native size).
+    let mut sws_preview: Option<ff::software::scaling::Context> = None;
+    let mut sws_full: Option<ff::software::scaling::Context> = None;
     let mut gate = FpsGate::new(0);
     let ui_tx = spawn_ui_encoder(on_frame);
 
@@ -693,7 +714,8 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                     use_hw = false;
                     DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
-                    sws_ctx = None;
+                    sws_preview = None;
+                    sws_full = None;
                     continue 'reconnect;
                 } else {
                     println!("sender: software decode failed too — not a hw issue, giving up");
@@ -727,7 +749,8 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                         HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                         use_hw = false;
                         DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
-                        sws_ctx = None;
+                        sws_preview = None;
+                        sws_full = None;
                         continue 'reconnect;
                     }
                     &sw_frame
@@ -736,40 +759,66 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 };
 
                 let (width, height) = (source_frame.width(), source_frame.height());
+                let need_cam = is_cam_running() && is_cam_active() && cam_client_connected();
 
-                if sws_ctx.is_none() {
-                    sws_ctx = Some(
+                // The preview is a canvas in the WebView, not a recording: it is
+                // displayed far smaller than the stream. Re-encoding a full 1080p
+                // frame to JPEG on one thread costs 30-50 ms, which would cap the
+                // preview at 20-30 fps no matter what the phone sends. Letting
+                // sws_scale do the downscale is nearly free, so the encoder only
+                // ever sees the preview-sized image.
+                let (preview_w, preview_h) = preview_dimensions(width, height);
+
+                if sws_preview.is_none() {
+                    sws_preview = Some(
                         ff::software::scaling::Context::get(
                             source_frame.format(),
                             width,
                             height,
                             ff::format::Pixel::BGR24,
-                            width,
-                            height,
+                            preview_w,
+                            preview_h,
                             ff::software::scaling::Flags::BILINEAR,
                         )
                         .expect("failed to build sws scaling context"),
                     );
                 }
 
-                let mut bgr_frame = ff::util::frame::Video::empty();
-                sws_ctx
-                    .as_mut()
-                    .unwrap()
-                    .run(source_frame, &mut bgr_frame)
-                    .expect("sws_scale failed");
-
-                let bgr_bytes = bgr_frame.data(0).to_vec();
-
-                if is_cam_running() && is_cam_active() && cam_client_connected() {
-                    push_frame(IncomingFrame::RawBgr(bgr_bytes.clone()));
+                if need_cam {
+                    if sws_full.is_none() {
+                        sws_full = Some(
+                            ff::software::scaling::Context::get(
+                                source_frame.format(),
+                                width,
+                                height,
+                                ff::format::Pixel::BGR24,
+                                width,
+                                height,
+                                ff::software::scaling::Flags::BILINEAR,
+                            )
+                            .expect("failed to build sws scaling context"),
+                        );
+                    }
+                    let mut bgr_frame = ff::util::frame::Video::empty();
+                    sws_full
+                        .as_mut()
+                        .unwrap()
+                        .run(source_frame, &mut bgr_frame)
+                        .expect("sws_scale failed");
+                    push_frame(IncomingFrame::RawBgr(bgr_frame.data(0).to_vec()));
                 }
 
                 if PREVIEW_ENABLED.load(Ordering::Acquire) {
+                    let mut bgr_frame = ff::util::frame::Video::empty();
+                    sws_preview
+                        .as_mut()
+                        .unwrap()
+                        .run(source_frame, &mut bgr_frame)
+                        .expect("sws_scale failed");
                     let _ = ui_tx.try_send(UiFrame {
-                        bgr_data: bgr_bytes,
-                        width,
-                        height,
+                        bgr_data: bgr_frame.data(0).to_vec(),
+                        width: preview_w,
+                        height: preview_h,
                     });
                 }
             }

@@ -90,6 +90,8 @@ export default {
     cpu: "CPU",
     batteryTemp: "Battery temp",
     fps: "FPS",
+    capture: "Capture",
+    encode: "Encode",
     frame: "Frame",
     send: "Send",
     receive: "Receive",

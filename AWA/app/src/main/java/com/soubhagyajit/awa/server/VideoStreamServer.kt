@@ -18,10 +18,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.OutputStream
@@ -45,7 +47,13 @@ object VideoStreamServer {
         val mobile_bandwidth_mbps: Float?,
         // Encoded size of the last MJPEG frame, in bytes. Makes the cost per
         // frame visible: bandwidth / fps only stays high if the JPEG is small.
-        val mobile_frame_bytes: Int? = null
+        val mobile_frame_bytes: Int? = null,
+        // What the camera pipeline produces, before the socket write. A gap
+        // between this and mobile_fps means the link, not the encoder, is the
+        // limit.
+        val mobile_capture_fps: Float? = null,
+        // Average milliseconds spent per frame on NV21 conversion + JPEG encode.
+        val mobile_encode_ms: Float? = null
     )
 
     @Serializable
@@ -113,6 +121,16 @@ object VideoStreamServer {
     private var server: EmbeddedServer<*, *>? = null
     @Volatile
     var latestFrame: ByteArray? = null
+
+    // One conflated wake-up channel per open MJPEG response, so a sender can
+    // block until the camera actually publishes instead of polling for it.
+    private val frameListeners = ConcurrentHashMap.newKeySet<Channel<Unit>>()
+
+    /** Called by the camera pipeline right after [latestFrame] was replaced. */
+    fun notifyFrameAvailable() {
+        if (frameListeners.isEmpty()) return
+        for (listener in frameListeners) listener.trySend(Unit)
+    }
 
     var onUserConnected: (() -> Unit)? = null
     var onUserDisconnected: (() -> Unit)? = null
@@ -309,39 +327,52 @@ object VideoStreamServer {
         var bytes = 0L
         var windowStart = System.nanoTime()
 
-        while (true) {
-            val frame = latestFrame
-            if (frame != null && frame !== lastSent) {
-                try {
-                    withContext(Dispatchers.IO) {
-                        outputStream.write(boundary)
-                        outputStream.write(contentType)
-                        outputStream.write("Content-Length: ${frame.size}\r\n\r\n".toByteArray())
-                        outputStream.write(frame)
-                        outputStream.flush()
-                    }
-                } catch (_: Exception) {
-                    break
-                }
-                lastSent = frame
-                frames++
-                bytes += frame.size
+        // Wait for a new frame instead of polling for one. Polling with delay(5)
+        // can only notice a frame on a 5 ms grid, so a 16.7 ms frame interval
+        // rounds up to 20 ms and the stream silently caps at 50 fps - which is
+        // exactly what a "60 fps" setting used to deliver.
+        val signal = Channel<Unit>(Channel.CONFLATED)
+        frameListeners.add(signal)
 
-                val now = System.nanoTime()
-                if (now - windowStart >= 2_000_000_000L) {
-                    val secs = (now - windowStart) / 1e9
-                    val fps = frames / secs
-                    val mbps = bytes * 8.0 / secs / 1_000_000.0
-                    mobileFps = fps.toFloat()
-                    mjpegBandwidthMbps = mbps.toFloat()
-                    Log.d("AWA", "MJPEG out: ${"%.1f".format(fps)} fps, ${(bytes / 1024 / secs).toLong()} KB/s")
-                    frames = 0
-                    bytes = 0L
-                    windowStart = now
+        try {
+            while (true) {
+                val frame = latestFrame
+                if (frame != null && frame !== lastSent) {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            outputStream.write(boundary)
+                            outputStream.write(contentType)
+                            outputStream.write("Content-Length: ${frame.size}\r\n\r\n".toByteArray())
+                            outputStream.write(frame)
+                            outputStream.flush()
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                    lastSent = frame
+                    frames++
+                    bytes += frame.size
+
+                    val now = System.nanoTime()
+                    if (now - windowStart >= 2_000_000_000L) {
+                        val secs = (now - windowStart) / 1e9
+                        val fps = frames / secs
+                        val mbps = bytes * 8.0 / secs / 1_000_000.0
+                        mobileFps = fps.toFloat()
+                        mjpegBandwidthMbps = mbps.toFloat()
+                        Log.d("AWA", "MJPEG out: ${"%.1f".format(fps)} fps, ${(bytes / 1024 / secs).toLong()} KB/s")
+                        frames = 0
+                        bytes = 0L
+                        windowStart = now
+                    }
+                } else {
+                    // The timeout only exists so a camera that stops producing
+                    // does not leave this coroutine parked forever.
+                    withTimeoutOrNull(500) { signal.receive() }
                 }
-            } else {
-                delay(5)
             }
+        } finally {
+            frameListeners.remove(signal)
         }
     }
 
