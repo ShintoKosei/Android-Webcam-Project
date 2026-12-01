@@ -152,8 +152,22 @@ jobs:
         run: yarn install --frozen-lockfile
 
       - name: Build Windows installer
+        shell: bash
         working-directory: CLIENT/tauri-client
-        run: yarn tauri build --bundles nsis
+        run: |
+          # Tauri downloads NSIS and verifies a pinned SHA-256. The download
+          # occasionally arrives corrupted on hosted runners ("hash mismatch of
+          # downloaded file"), which fails the job after ~35 minutes of work.
+          # Cargo is already warm by then, so retrying is cheap.
+          for attempt in 1 2 3; do
+            if yarn tauri build --bundles nsis; then
+              exit 0
+            fi
+            echo "::warning::bundling attempt $attempt failed, retrying in 10s"
+            sleep 10
+          done
+          echo "::error::bundling failed after 3 attempts"
+          exit 1
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
