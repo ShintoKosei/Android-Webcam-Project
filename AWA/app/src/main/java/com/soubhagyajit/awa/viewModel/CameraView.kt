@@ -1174,7 +1174,7 @@ class CameraViewModel : ViewModel() {
             }
             if (camera == null) {
                 bindCamera()
-                return
+                return@addListener
             }
             mjpegCamera = camera
             Log.d(
