@@ -18,7 +18,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.util.Range
 import android.util.Size
 import android.view.MotionEvent
 import android.view.View
@@ -142,6 +141,8 @@ class CameraViewModel : ViewModel() {
     private var analyzerFrames = 0
     private var analyzerBusyNs = 0L
     private var analyzerWindowStart = System.nanoTime()
+    // nanoTime of the last frame we actually processed, used to enforce targetFps.
+    private var lastAnalyzedNs = 0L
     @Volatile private var measuredMjpegFps: Float? = null
     private var cpuSampleTotal: Long? = null
     private var cpuSampleBusy: Long? = null
@@ -1009,6 +1010,7 @@ class CameraViewModel : ViewModel() {
 
             val activeRes = s.resolution
             lastReportedSize = null
+            lastAnalyzedNs = 0L
             _settings.value = _settings.value.copy(activeSize = null)
 
             // Selector for ImageAnalysis (the stream that is sent to the PC)
@@ -1034,22 +1036,28 @@ class CameraViewModel : ViewModel() {
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setResolutionSelector(resSelector)
 
-            // CameraX treats this as a hint and clamps it to the AE ranges the
-            // camera advertises, so an unsupported value degrades to the closest
-            // supported rate instead of breaking the bind.
-            if (s.targetFps > 0) {
-                try {
-                    analysisBuilder.setTargetFrameRate(Range(s.targetFps, s.targetFps))
-                } catch (e: IllegalArgumentException) {
-                    Log.w("AWA", "Camera rejected ${s.targetFps} fps; using its default rate", e)
-                }
-            }
-
+            // The rate cap is enforced in the analyzer below rather than through
+            // ImageAnalysis.Builder: CameraX 1.4 has no setTargetFrameRate(), and
+            // throttling there would still run the camera at full speed. Dropping
+            // frames before the NV21 conversion and JPEG encode is what actually
+            // saves CPU, heat and bandwidth.
             val imageAnalysis = analysisBuilder
                 .build()
                 .also {
                     it.setAnalyzer(executor) { imageProxy ->
                         val frameStart = System.nanoTime()
+
+                        val cap = _settings.value.targetFps
+                        if (cap > 0) {
+                            val interval = 1_000_000_000L / cap
+                            val last = lastAnalyzedNs
+                            if (last != 0L && frameStart - last < interval) {
+                                imageProxy.close()
+                                return@setAnalyzer
+                            }
+                            lastAnalyzedNs = frameStart
+                        }
+
                         try {
                             val width = imageProxy.width
                             val height = imageProxy.height
@@ -1475,8 +1483,8 @@ class CameraViewModel : ViewModel() {
         if (_settings.value.targetFps == clamped) return
         _settings.value = _settings.value.copy(targetFps = clamped)
         when (_streamMode.value) {
-            // CameraX only applies the rate at bind time, so rebind the analysis use case.
-            StreamMode.MJPEG -> if (cameraProvider != null) bindCamera()
+            // The MJPEG analyzer reads targetFps on every frame, so no rebind.
+            StreamMode.MJPEG -> Unit
             // RootEncoder bakes the rate into prepareVideo, so the stream must restart.
             StreamMode.H264_RTSP -> if (rtspCamera != null) restartRtspCamera("frame rate changed to $clamped")
         }
