@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useI18n } from "../i18n";
 
 export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef, flipH, flipV }) {
+  const { t } = useI18n();
   const videoRef = useRef(null);
   const phoneConnectedRef = useRef(phoneConnected);
   const showPreviewRef = useRef(showPreview);
@@ -94,18 +96,18 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
   }, [frameHandlerRef]);
 
   const placeholderTitle = previewExpired
-    ? "PREVIEW PAUSED"
+    ? t("preview.paused")
     : phoneConnected
-      ? "CONNECTING TO PHONE"
+      ? t("preview.connecting")
       : cameraActive
-        ? "VIRTUAL CAM STARTED"
-        : "CONNECT PHONE TO START STREAMING";
+        ? t("preview.vcStarted")
+        : t("preview.connectPhone");
   const placeholderSubtitle = previewExpired
-    ? "CLICK SHOW PREVIEW FOR 30S"
+    ? t("preview.pausedSub")
     : phoneConnected
-      ? "WAITING FOR PHONE FEED"
+      ? t("preview.waitingFeed")
       : cameraActive
-        ? "CAMERA ACTIVE - NO PHONE FEED"
+        ? t("preview.cameraActive")
         : "";
 
   return (
@@ -118,7 +120,7 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
         id="videoStream"
         className={`${showPreview && hasLiveFrame ? "block" : "hidden"} max-w-full max-h-full rounded-2xl border border-slate-700/50 video-glow object-contain transition-all duration-500`}
         style={{ transform: `scale(${flipH ? -1 : 1}, ${flipV ? -1 : 1})` }}
-        aria-label="Live camera preview"
+        aria-label={t("preview.aria")}
       />
       {(!showPreview || !hasLiveFrame) && (
         <div className="absolute inset-0 flex items-center justify-center rounded-2xl border border-slate-700/50 bg-[#181818]">

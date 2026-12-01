@@ -47,6 +47,8 @@ pub fn run() {
             sender::sender_decoder_mode,
             sender::sender_last_end_reason,
             sender::sender_stats,
+            sender::set_target_fps,
+            sender::target_fps,
             sender::refresh_preview_channel,
             sender::set_preview_enabled,
             sender::preview_frame_ack

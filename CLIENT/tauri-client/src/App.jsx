@@ -4,7 +4,6 @@ import Installer from "./components/Installer";
 import About from "./components/About";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import {
-  getAllWindows,
   getCurrentWindow,
   Window,
 } from "@tauri-apps/api/window";
@@ -13,19 +12,31 @@ import { emit } from "@tauri-apps/api/event";
 import { exit, relaunch } from "@tauri-apps/plugin-process";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useState } from "react";
-import { Webview } from "@tauri-apps/api/webview";
 import { load } from "@tauri-apps/plugin-store";
+import { useI18n } from "./i18n";
 
 function App() {
   const [isFirstRun, setIsFirstRun] = useState(null);
+  const { t, language, setLanguage, ready } = useI18n();
 
   const setupMenu = async () => {
+    // Tauri flips a check item before its action runs, so re-selecting the
+    // current language would leave the tick on the wrong entry. Rebuilding the
+    // menu puts it back.
+    const pickLanguage = (code) => {
+      if (language === code) {
+        setupMenu();
+        return;
+      }
+      setLanguage(code);
+    };
+
     const settings = await load("settings.json", { autoSave: false });
     let showStats = await settings.get("showStats");
     if (typeof showStats !== "boolean") showStats = true;
     const showStatsItem = await CheckMenuItem.new({
       id: "show-stats",
-      text: "Show Stats",
+      text: t("menu.showStats"),
       checked: showStats,
       action: async () => {
         showStats = !showStats;
@@ -36,43 +47,63 @@ function App() {
       },
     });
 
+    const languageMenu = await Submenu.new({
+      id: "language",
+      text: t("menu.language"),
+      items: [
+        await CheckMenuItem.new({
+          id: "language-en",
+          text: t("language.english"),
+          checked: language === "en",
+          action: () => pickLanguage("en"),
+        }),
+        await CheckMenuItem.new({
+          id: "language-zh",
+          text: t("language.chinese"),
+          checked: language === "zh",
+          action: () => pickLanguage("zh"),
+        }),
+      ],
+    });
+
     const menu = await Menu.new({
       items: [
         {
           id: "file",
-          text: "File",
+          text: t("menu.file"),
           items: [
             await MenuItem.new({
               id: "quit",
-              text: "Quit",
+              text: t("menu.quit"),
               action: () => exit(0),
             }),
             await MenuItem.new({
               id: "restart",
-              text: "Restart",
+              text: t("menu.restart"),
               action: () => relaunch(),
             }),
           ],
         },
         {
           id: "tools",
-          text: "Tools",
+          text: t("menu.tools"),
           items: [
             showStatsItem,
+            languageMenu,
             await MenuItem.new({
               id: "setup",
-              text: "Run Setup Again",
+              text: t("menu.runSetup"),
               action: () => startAutoInstall(),
             }),
           ],
         },
         {
           id: "help",
-          text: "Help",
+          text: t("menu.help"),
           items: [
             await MenuItem.new({
               id: "about",
-              text: "About",
+              text: t("menu.about"),
               action: () => openAboutWindow(),
             }),
           ],
@@ -95,18 +126,24 @@ function App() {
 
     new WebviewWindow("About", {
       url: "/about",
-      title: "About AWC",
+      title: `About AWC`,
       width: 440,
       height: 540,
       center: true,
       resizable: false,
     });
   };
+  // Rebuilding the menu on a language change is what keeps the native menu in
+  // sync; `ready` covers the initial read of the saved preference.
+  useEffect(() => {
+    if (getCurrentWindow().label !== "main") return;
+    setupMenu();
+  }, [language, ready]);
+
   useEffect(() => {
     // App is mounted in each webview; only the main client owns the menu and setup flow.
     if (getCurrentWindow().label !== "main") return;
 
-    setupMenu();
     const initStore = async () => {
       const store = await load("settings.json", { autoSave: false });
       const value = await store.get("isFirstRun")

@@ -3,9 +3,11 @@ import { getCurrentWindow, Window } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
+import { useI18n } from "../i18n";
 
 function Installer() {
-  const [progressMsg, setProgressMsg] = useState("Starting...");
+  const { t } = useI18n();
+  const [progressMsg, setProgressMsg] = useState(t("installer.starting"));
   const [progressPct, setProgressPct] = useState(0);
 
   const [closeTimeout, setCloseTimeout] = useState(1500);
@@ -79,10 +81,10 @@ function Installer() {
         <div className="container relative z-10 w-112.5 p-8 glass-panel rounded-4xl">
           <div id="headerArea" className="text-center mb-8">
             <h1 className="text-2xl font-bold text-white mb-2 tracking-tight">
-              Setting Up Components
+              {t("installer.title")}
             </h1>
             <p className="text-slate-400 text-sm">
-              Preparing your virtual camera drivers...
+              {t("installer.subtitle")}
             </p>
           </div>
 
@@ -138,7 +140,7 @@ function Installer() {
             id="closeButton"
             className="w-full mt-6 py-3 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-xl transition-all active:scale-95"
           >
-            Close Installer
+            {t("installer.close")}
           </button>
         </div>
       </div>

@@ -56,7 +56,9 @@ object VideoStreamServer {
         val zoom_min: Float,
         val stream_protocol: CameraViewModel.StreamMode,
         val server_port: Int? = null,
-        val rtsp_port: Int? = null
+        val rtsp_port: Int? = null,
+        // Capture frame rate cap in fps; 0 (or null on older clients) = camera default.
+        val fps: Int? = null
     )
 
     @Serializable
@@ -71,6 +73,7 @@ object VideoStreamServer {
         val stream_quality: Int,
         val flash: Boolean = false,
         val has_flash_unit: Boolean? = null,
+        val fps: Int = 0,
     )
 
     @Serializable
@@ -85,6 +88,7 @@ object VideoStreamServer {
         val switchCamera: Boolean? = null,
         val camera: String? = null,
         val stream_quality: Int? = null,
+        val fps: Int? = null,
     )
 
     var featuresProvider: (() -> FeaturesResponse)? = null
@@ -267,6 +271,7 @@ object VideoStreamServer {
                         focus_distance = params["focus_distance"]?.toFloatOrNull(),
                         switchCamera = if (params.contains("switch_camera")) true else null,
                         stream_quality = params["stream_quality"]?.toIntOrNull(),
+                        fps = params["fps"]?.toIntOrNull(),
                     )
 
                     val error = onSettingsUpdated?.invoke(update)

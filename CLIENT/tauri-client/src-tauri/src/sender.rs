@@ -36,6 +36,69 @@ static HW_DECODE_FAILED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
 static CLIENT_FRAMES: AtomicU64 = AtomicU64::new(0);
 static CLIENT_BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
 
+/// Upper bound for frames handed to the virtual camera and the preview, in
+/// frames per second. 0 means "follow the phone" (no limiting).
+static TARGET_FPS: AtomicU32 = AtomicU32::new(0);
+
+#[tauri::command]
+pub fn set_target_fps(fps: u32) {
+    TARGET_FPS.store(fps.min(240), Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn target_fps() -> u32 {
+    TARGET_FPS.load(Ordering::Relaxed)
+}
+
+/// Drops frames so the forwarded rate stays at or below the configured cap.
+///
+/// A plain "at least one interval since the last frame" test would quantise
+/// hard: a 30 fps source capped at 25 fps would settle on every second frame
+/// (15 fps) because 33 ms never reaches 40 ms. Instead the deadline advances
+/// by exactly one interval, so short and long gaps average out to the cap.
+struct FpsGate {
+    next: Option<Instant>,
+    fps: u32,
+}
+
+impl FpsGate {
+    fn new() -> Self {
+        Self { next: None, fps: 0 }
+    }
+
+    fn allow(&mut self) -> bool {
+        let fps = TARGET_FPS.load(Ordering::Relaxed);
+        // Changing the cap invalidates a deadline computed for the old one.
+        if fps != self.fps {
+            self.fps = fps;
+            self.next = None;
+        }
+        if fps == 0 {
+            return true;
+        }
+
+        let interval = Duration::from_micros(1_000_000 / u64::from(fps));
+        let now = Instant::now();
+        match self.next {
+            Some(next) if now < next => false,
+            Some(next) => {
+                // Keep the phase after a short gap, but do not burst-catch-up
+                // after a long stall.
+                self.next = Some(if now.duration_since(next) > interval {
+                    now + interval
+                } else {
+                    next + interval
+                });
+                true
+            }
+            None => {
+                self.next = Some(now + interval);
+                true
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CpuSnapshot {
     busy: u64,
@@ -376,13 +439,20 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
     // a feed that goes silent for several seconds ends with a reason, rather
     // than leaving this thread stuck in a read and wedging stop_sender().
     let mut last_preview_emit = Instant::now() - Duration::from_millis(66);
+    let mut gate = FpsGate::new();
 
     let end = tauri::async_runtime::block_on(mjpeg::run_session(
         &url,
         || SENDER_RUNNING.load(Ordering::Relaxed),
         |jpeg| {
-            CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
+            // The phone keeps sending every frame it produces, so the byte
+            // counter stays on real traffic while the frame counter reports
+            // what was actually forwarded.
             CLIENT_BYTES_RECEIVED.fetch_add(jpeg.len() as u64, Ordering::Relaxed);
+            if !gate.allow() {
+                return;
+            }
+            CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
             if is_cam_running() && is_cam_active() && cam_client_connected() {
                 push_frame(IncomingFrame::Jpeg(jpeg.clone()));
             }
@@ -560,6 +630,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
     let mut sws_ctx: Option<ff::software::scaling::Context> = None;
+    let mut gate = FpsGate::new();
     let ui_tx = spawn_ui_encoder(on_frame);
 
     'reconnect: while SENDER_RUNNING.load(Ordering::Relaxed) {
@@ -625,6 +696,12 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
 
             let mut decoded_frame = ff::util::frame::Video::empty();
             while decoder.receive_frame(&mut decoded_frame).is_ok() {
+                // The decoder must still consume every packet, but the colour
+                // conversion, virtual camera push and preview encode below are
+                // skipped for frames above the configured cap.
+                if !gate.allow() {
+                    continue;
+                }
                 CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
                 let mut sw_frame = ff::util::frame::Video::empty();
                 let source_frame: &ff::util::frame::Video = if use_hw {

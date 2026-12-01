@@ -527,6 +527,10 @@ fun SettingsPanel(
 
                         ResolutionDropdown(camView = camView, settings = settings)
 
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        FrameRateDropdown(camView = camView, settings = settings)
+
                         Spacer(modifier = Modifier.height(16.dp))
 
                         if (streamMode == CameraViewModel.StreamMode.MJPEG) {
@@ -671,6 +675,48 @@ fun ResolutionDropdown(camView: CameraViewModel, settings: CameraViewModel.Camer
         }
     }
 }
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FrameRateDropdown(camView: CameraViewModel, settings: CameraViewModel.CameraSettings) {
+    // 0 = leave the camera on its own default rate.
+    val options = listOf(0, 60, 30, 25, 20, 15, 10, 5)
+    val current = settings.targetFps
+    var expanded by remember { mutableStateOf(false) }
+
+    ExposedDropdownMenuBox(
+        expanded = expanded,
+        onExpandedChange = { expanded = it }
+    ) {
+        OutlinedTextField(
+            value = if (current <= 0) "Auto" else "$current fps",
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("Frame rate") },
+            supportingText = { Text("Lower values cut phone CPU, heat and bandwidth") },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+            modifier = Modifier
+                .menuAnchor()
+                .fillMaxWidth()
+        )
+
+        ExposedDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            options.forEach { fps ->
+                DropdownMenuItem(
+                    text = { Text(if (fps <= 0) "Auto (camera default)" else "$fps fps") },
+                    onClick = {
+                        camView.setTargetFps(fps)
+                        Log.d("AWA", "Frame rate set to $fps")
+                        expanded = false
+                    }
+                )
+            }
+        }
+    }
+}
+
 fun getLocalIpAddress(): String? {
     try {
         val interfaces = NetworkInterface.getNetworkInterfaces()
