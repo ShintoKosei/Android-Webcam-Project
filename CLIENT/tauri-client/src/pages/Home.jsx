@@ -1108,6 +1108,7 @@ function Home() {
           mobile_capture_fps: phoneStats?.mobile_capture_fps ?? null,
           mobile_encode_ms: phoneStats?.mobile_encode_ms ?? null,
           mobile_encoder: phoneStats?.mobile_encoder ?? null,
+          mobile_fps_range: phoneStats?.mobile_fps_range ?? null,
           client_cpu_percent: clientStats?.client_cpu_percent ?? null,
           client_temperature_c: clientStats?.client_temperature_c ?? null,
           client_fps: clientStats?.client_fps ?? null,
@@ -1761,6 +1762,11 @@ function Home() {
                 {stats.mobile_encoder && String(stats.mobile_encoder).includes(":") && (
                   <div className="col-span-2 break-words text-[10px] leading-tight text-amber-400/80">
                     {String(stats.mobile_encoder).replace(/^sw:\s*/, "")}
+                  </div>
+                )}
+                {stats.mobile_fps_range && (
+                  <div className="col-span-2 break-words text-[10px] leading-tight text-sky-400/70">
+                    {String(stats.mobile_fps_range)}
                   </div>
                 )}
               </div>

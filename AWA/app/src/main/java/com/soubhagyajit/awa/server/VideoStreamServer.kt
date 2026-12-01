@@ -55,7 +55,11 @@ object VideoStreamServer {
         // Average milliseconds spent per frame on NV21 conversion + JPEG encode.
         val mobile_encode_ms: Float? = null,
         // "hw" when the SoC JPEG block is encoding, "sw" when it fell back.
-        val mobile_encoder: String? = null
+        val mobile_encoder: String? = null,
+        // RTSP only: the AE target range that ended up on the capture request,
+        // plus the ranges the sensor advertises at this size. A "[30, 60]" here
+        // explains a stream that never reaches 60 no matter what is requested.
+        val mobile_fps_range: String? = null
     )
 
     @Serializable

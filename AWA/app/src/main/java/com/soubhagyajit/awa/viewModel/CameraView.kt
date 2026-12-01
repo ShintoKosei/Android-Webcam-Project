@@ -46,6 +46,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pedro.common.ConnectChecker
+import com.pedro.encoder.input.video.Camera2ApiManager
 import com.pedro.library.view.OpenGlView
 import com.pedro.rtspserver.RtspServerCamera2
 import com.pedro.rtspserver.server.ClientListener
@@ -153,6 +154,17 @@ class CameraViewModel : ViewModel() {
     // Set once the camera rejects an AE target range, so we stop asking for it.
     private var fpsRangeUnsupported = false
     @Volatile private var measuredMjpegFps: Float? = null
+    // Rate RootEncoder actually encodes at. The configured value is a request;
+    // this is the measurement, and only it can explain a shortfall.
+    @Volatile private var rtspMeasuredFps: Float? = null
+    // AE target range that ended up on the RTSP capture request, e.g. "[60, 60]".
+    @Volatile private var rtspAppliedFpsRange: String? = null
+    // Ranges the sensor advertises at the streaming size, for diagnostics.
+    @Volatile private var rtspSupportedFpsRanges: String? = null
+    // Camera2Base keeps its Camera2ApiManager private and exposes no getter, so
+    // the field is resolved once by reflection and reused.
+    private var cameraManagerField: java.lang.reflect.Field? = null
+    private var cameraManagerFieldLookedUp = false
     // Reused across frames. Allocating a fresh stream per frame meant ~1 MB of
     // array copying plus a steady stream of garbage at 40+ fps.
     private var jpegStream: ByteArrayOutputStream? = null
@@ -460,13 +472,14 @@ class CameraViewModel : ViewModel() {
                 mobile_battery_level_percent = batteryLevel,
                 mobile_is_charging = isCharging,
                 mobile_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps
-                    else if (rtspCameraActive) configuredFps.toFloat() else null,
+                    else if (rtspCameraActive) (rtspMeasuredFps ?: configuredFps.toFloat()) else null,
                 mobile_bandwidth_mbps = if (_streamMode.value == StreamMode.MJPEG)
                     VideoStreamServer.currentMjpegBandwidthMbps()
                     else VideoStreamServer.currentRtspBandwidthMbps(),
                 mobile_frame_bytes = if (_streamMode.value == StreamMode.MJPEG)
                     lastJpegBytes.takeIf { it > 0 } else null,
-                mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps else null,
+                mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps
+                    else if (rtspCameraActive) rtspMeasuredFps else null,
                 mobile_encode_ms = if (_streamMode.value == StreamMode.MJPEG) measuredEncodeMs else null,
                 mobile_encoder = if (_streamMode.value == StreamMode.MJPEG) {
                     when {
@@ -475,6 +488,12 @@ class CameraViewModel : ViewModel() {
                             "sw: ${HardwareJpegEncoder.lastFailure}"
                         else -> "sw"
                     }
+                } else null,
+                mobile_fps_range = if (rtspCameraActive) {
+                    listOfNotNull(
+                        rtspAppliedFpsRange?.let { "applied=$it" },
+                        rtspSupportedFpsRanges?.let { "supported=$it" }
+                    ).joinToString(" ").ifEmpty { null }
                 } else null
             )
             }
@@ -817,15 +836,20 @@ class CameraViewModel : ViewModel() {
             }
             try {
                 val controlsRestored = AtomicBoolean(false)
-                camera.setFpsListener {
+                camera.setFpsListener { measured ->
+                    rtspMeasuredFps = measured.toFloat()
                     if (controlsRestored.compareAndSet(false, true)) {
                         mainHandler.post {
                             if (rtspCamera === camera) {
                                 restoreRtspCameraControls(camera)
+                                lockRtspFpsRange(camera, rtspFps)
                             }
                         }
                     }
                 }
+                rtspMeasuredFps = null
+                rtspAppliedFpsRange = null
+                rtspSupportedFpsRanges = null
                 camera.startStream()
                 rtspWakeRequested = false
                 Log.d("AWA", "RTSP server started on port $rtspPort")
@@ -890,6 +914,76 @@ class CameraViewModel : ViewModel() {
             "AWA",
             "RTSP controls restored after first frame: exposure=$exposure, zoom=$zoom, focus=${settings.focusMode}"
         )
+    }
+
+    /**
+     * Pin the AE target frame rate instead of letting the HAL choose inside it.
+     *
+     * RootEncoder's own adaptFpsRange() picks the advertised range that merely
+     * *contains* the requested rate and scores candidates by distance, so a
+     * 60 fps request can land on a "30-60" range that the camera then runs at
+     * 50 under 50 Hz lighting. Setting CONTROL_AE_TARGET_FPS_RANGE to an exact
+     * [60, 60] removes that freedom. If the sensor has no exact range the
+     * widest containing range is used, and the result is reported through
+     * /stats so a shortfall can be attributed rather than guessed at.
+     */
+    private fun lockRtspFpsRange(camera: RtspServerCamera2, targetFps: Int) {
+        if (rtspCamera !== camera) return
+        val size = _settings.value.resolution.size
+        val facing = runCatching { camera.cameraFacing }.getOrNull()
+        val supported = runCatching { camera.getSupportedFps(size, facing) }
+            .getOrNull()
+            .orEmpty()
+        rtspSupportedFpsRanges = supported
+            .joinToString(" ") { "${it.lower}-${it.upper}" }
+            .ifEmpty { null }
+        if (supported.isEmpty()) {
+            Log.w("AWA", "RTSP: camera advertises no fps ranges; leaving the request alone")
+            return
+        }
+
+        val exact = supported.firstOrNull { it.lower == targetFps && it.upper == targetFps }
+        val chosen = exact
+            ?: supported.filter { it.lower <= targetFps && it.upper >= targetFps }
+                .maxByOrNull { it.upper }
+        if (chosen == null) {
+            Log.w("AWA", "RTSP: no advertised range covers $targetFps fps; leaving the request alone")
+            return
+        }
+        if (exact == null) {
+            Log.i("AWA", "RTSP: sensor has no exact $targetFps fps range; using $chosen")
+        }
+
+        val manager = rtspCameraManager(camera) ?: run {
+            Log.w("AWA", "RTSP: Camera2ApiManager unreachable; RootEncoder keeps the range")
+            return
+        }
+        val applied = runCatching {
+            manager.setCustomRequest { builder ->
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosen)
+                rtspAppliedFpsRange = "[${chosen.lower}, ${chosen.upper}]"
+            }
+        }.getOrElse {
+            Log.e("AWA", "RTSP: applying AE range $chosen failed", it)
+            false
+        }
+        Log.i("AWA", "RTSP: AE target range $chosen applied=$applied")
+    }
+
+    /** Camera2Base keeps its Camera2ApiManager private and exposes no getter. */
+    private fun rtspCameraManager(camera: RtspServerCamera2): Camera2ApiManager? {
+        if (!cameraManagerFieldLookedUp) {
+            cameraManagerFieldLookedUp = true
+            var type: Class<*>? = camera.javaClass
+            while (type != null && cameraManagerField == null) {
+                cameraManagerField = runCatching { type.getDeclaredField("cameraManager") }
+                    .getOrNull()
+                    ?.apply { isAccessible = true }
+                type = type.superclass
+            }
+        }
+        return runCatching { cameraManagerField?.get(camera) as? Camera2ApiManager }
+            .getOrNull()
     }
 
     private fun startRtspWakeListener() {
