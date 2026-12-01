@@ -4,7 +4,6 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.util.Log
-import java.nio.ByteBuffer
 
 /**
  * Hardware JPEG encoder on top of MediaCodec, with the caller falling back to
@@ -16,15 +15,17 @@ import java.nio.ByteBuffer
  * how fast the network or the camera are. The dedicated JPEG block on the SoC
  * does the same work in a few milliseconds.
  *
- * Every failure path is designed to disable the encoder and report null rather
- * than throw: a device without a usable JPEG encoder must simply keep using the
- * software path it had before.
+ * Every failure path disables the encoder and reports null rather than throwing:
+ * a device without a usable JPEG encoder must simply keep using the software
+ * path it had before. The reason is kept in [lastFailure] so the desktop status
+ * panel can show it instead of forcing a logcat session.
  */
 class HardwareJpegEncoder private constructor(
     private val codec: MediaCodec,
     private val width: Int,
     private val height: Int,
     private val layout: Int,
+    private val colorFormat: Int,
     private var quality: Int,
 ) {
     companion object {
@@ -43,58 +44,91 @@ class HardwareJpegEncoder private constructor(
         private const val LAYOUT_FLEXIBLE = 2
 
         /**
+         * Short reason the hardware path is not in use, or null when it is.
+         * Shown in the status panel, so keep it to a few words.
+         */
+        @Volatile
+        var lastFailure: String? = null
+            private set
+
+        private fun fail(reason: String): HardwareJpegEncoder? {
+            lastFailure = reason
+            Log.i(TAG, "Hardware JPEG encoder unavailable: $reason")
+            return null
+        }
+
+        /**
          * Returns null when this device has no JPEG encoder we know how to feed.
          * The caller then keeps using the software encoder.
+         *
+         * Encoders advertise their input layouts differently - some only accept
+         * a flexible Image, others only planar or semi-planar buffers - so every
+         * advertised format is tried with a fresh codec until one configures.
          */
         fun create(width: Int, height: Int, quality: Int): HardwareJpegEncoder? {
-            if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) return null
-            var codec: MediaCodec? = null
-            return try {
-                codec = MediaCodec.createEncoderByType(MIME)
-                val caps = codec.codecInfo.getCapabilitiesForType(MIME)
-                val layout = when {
-                    caps.colorFormats.contains(
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
-                    ) -> LAYOUT_I420
-
-                    caps.colorFormats.contains(
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-                    ) -> LAYOUT_NV12
-
-                    caps.colorFormats.contains(
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-                    ) -> LAYOUT_FLEXIBLE
-
-                    else -> {
-                        Log.i(TAG, "Hardware JPEG encoder advertises no usable YUV format")
-                        codec.release()
-                        return null
-                    }
-                }
-
-                val format = MediaFormat.createVideoFormat(MIME, width, height).apply {
-                    setInteger(
-                        MediaFormat.KEY_COLOR_FORMAT,
-                        if (layout == LAYOUT_I420) {
-                            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
-                        } else if (layout == LAYOUT_NV12) {
-                            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-                        } else {
-                            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-                        }
-                    )
-                    setInteger(MediaFormat.KEY_QUALITY, quality.coerceIn(10, 100))
-                }
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                codec.start()
-                Log.i(TAG, "Hardware JPEG encoder active (${width}x$height, layout=$layout)")
-                HardwareJpegEncoder(codec, width, height, layout, quality)
-            } catch (e: Exception) {
-                Log.i(TAG, "Hardware JPEG encoder unavailable, using software", e)
-                runCatching { codec?.stop() }
-                runCatching { codec?.release() }
-                null
+            if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) {
+                return fail("odd size ${width}x$height")
             }
+            lastFailure = null
+
+            // A codec that fails configure() is left unusable, so every attempt
+            // needs its own instance.
+            val formats: IntArray = try {
+                val probe = MediaCodec.createEncoderByType(MIME)
+                val advertised = probe.codecInfo.getCapabilitiesForType(MIME).colorFormats
+                probe.release()
+                advertised
+            } catch (e: Exception) {
+                return fail("no codec: ${e.message ?: e.javaClass.simpleName}")
+            }
+
+            val candidates = buildList {
+                if (formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)) {
+                    add(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar to LAYOUT_I420)
+                }
+                if (formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)) {
+                    add(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar to LAYOUT_NV12)
+                }
+                // Vendor NV12 variant: same interleaved UV order as SemiPlanar.
+                if (formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420PackedSemiPlanar)) {
+                    add(
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420PackedSemiPlanar
+                                to LAYOUT_NV12
+                    )
+                }
+                if (formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)) {
+                    add(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible to LAYOUT_FLEXIBLE)
+                }
+            }
+            if (candidates.isEmpty()) {
+                return fail("no yuv format [${formats.joinToString(",")}]")
+            }
+
+            var lastError: String? = null
+            for ((format, layout) in candidates) {
+                var codec: MediaCodec? = null
+                try {
+                    codec = MediaCodec.createEncoderByType(MIME)
+                    val mediaFormat = MediaFormat.createVideoFormat(MIME, width, height).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, format)
+                        setInteger(MediaFormat.KEY_QUALITY, quality.coerceIn(10, 100))
+                        // Some vendor encoders refuse to configure without these
+                        // even though JPEG has no real notion of a bitrate.
+                        setInteger(MediaFormat.KEY_BIT_RATE, width * height * 4)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                    }
+                    codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec.start()
+                    Log.i(TAG, "Hardware JPEG encoder active (${width}x$height, layout=$layout)")
+                    return HardwareJpegEncoder(codec, width, height, layout, format, quality)
+                } catch (e: Exception) {
+                    lastError = "0x${Integer.toHexString(format)}: " +
+                            (e.message ?: e.javaClass.simpleName)
+                    runCatching { codec?.stop() }
+                    runCatching { codec?.release() }
+                }
+            }
+            return fail("configure failed, $lastError")
         }
     }
 
@@ -105,13 +139,13 @@ class HardwareJpegEncoder private constructor(
     private val info = MediaCodec.BufferInfo()
     private var packed = ByteArray(0)
 
-    /** True while this encoder can still be used. */
-    val usable: Boolean get() = !broken
+    /** True when this instance was built for the given frame size. */
+    fun matches(frameWidth: Int, frameHeight: Int): Boolean =
+        frameWidth == width && frameHeight == height
 
     /**
      * Encodes one NV21 frame. Returns null when the frame could not be produced,
-     * in which case the caller must fall back to the software encoder; three
-     * consecutive failures disable this instance for good.
+     * in which case the caller must fall back to the software encoder.
      */
     @Synchronized
     fun encode(nv21: ByteArray, quality: Int): ByteArray? {
@@ -122,6 +156,7 @@ class HardwareJpegEncoder private constructor(
             encodeLocked(nv21)
         } catch (e: Exception) {
             Log.w(TAG, "Hardware JPEG encode failed; disabling it", e)
+            lastFailure = "encode: ${e.message ?: e.javaClass.simpleName}"
             disable()
             null
         }
@@ -143,48 +178,55 @@ class HardwareJpegEncoder private constructor(
 
     private fun reconfigure(quality: Int): Boolean = try {
         codec.stop()
-        val format = MediaFormat.createVideoFormat(MIME, width, height).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                if (layout == LAYOUT_I420) {
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
-                } else if (layout == LAYOUT_NV12) {
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-                } else {
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-                }
-            )
+        val mediaFormat = MediaFormat.createVideoFormat(MIME, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
             setInteger(MediaFormat.KEY_QUALITY, quality.coerceIn(10, 100))
+            setInteger(MediaFormat.KEY_BIT_RATE, width * height * 4)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
         }
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         codec.start()
         this.quality = quality
         true
     } catch (e: Exception) {
         Log.w(TAG, "Hardware JPEG reconfigure failed; disabling it", e)
+        lastFailure = "reconfigure: ${e.message ?: e.javaClass.simpleName}"
         disable()
         false
     }
 
     private fun encodeLocked(nv21: ByteArray): ByteArray? {
-        val inIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
-        if (inIndex < 0) return null
-
         val expected = width * height * 3 / 2
-        if (nv21.size < expected) return null
+        if (nv21.size < expected) {
+            lastFailure = "size mismatch ${nv21.size}<$expected"
+            return null
+        }
+
+        val inIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+        if (inIndex < 0) {
+            lastFailure = "input timeout"
+            return null
+        }
 
         if (layout == LAYOUT_FLEXIBLE) {
-            val image = codec.getInputImage(inIndex) ?: return null
+            val image = codec.getInputImage(inIndex)
+            if (image == null) {
+                lastFailure = "no input image"
+                return null
+            }
             fillImage(image, nv21)
-            codec.queueInputBuffer(inIndex, 0, expected, framePts++, 0)
         } else {
-            val input = codec.getInputBuffer(inIndex) ?: return null
+            val input = codec.getInputBuffer(inIndex)
+            if (input == null) {
+                lastFailure = "no input buffer"
+                return null
+            }
             if (packed.size < expected) packed = ByteArray(expected)
             pack(nv21, packed)
             input.clear()
             input.put(packed, 0, expected)
-            codec.queueInputBuffer(inIndex, 0, expected, framePts++, 0)
         }
+        codec.queueInputBuffer(inIndex, 0, expected, framePts++, 0)
 
         while (true) {
             val outIndex = codec.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
@@ -193,6 +235,7 @@ class HardwareJpegEncoder private constructor(
                     val out = codec.getOutputBuffer(outIndex)
                     if (out == null || info.size <= 0) {
                         codec.releaseOutputBuffer(outIndex, false)
+                        lastFailure = "empty output"
                         return null
                     }
                     val jpeg = ByteArray(info.size)
@@ -202,7 +245,10 @@ class HardwareJpegEncoder private constructor(
                     return jpeg
                 }
 
-                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> return null
+                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    lastFailure = "output timeout"
+                    return null
+                }
 
                 // INFO_OUTPUT_FORMAT_CHANGED / INFO_OUTPUT_BUFFERS_CHANGED: retry.
                 else -> Unit

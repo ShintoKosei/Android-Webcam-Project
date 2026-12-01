@@ -468,8 +468,14 @@ class CameraViewModel : ViewModel() {
                     lastJpegBytes.takeIf { it > 0 } else null,
                 mobile_capture_fps = if (_streamMode.value == StreamMode.MJPEG) measuredMjpegFps else null,
                 mobile_encode_ms = if (_streamMode.value == StreamMode.MJPEG) measuredEncodeMs else null,
-                mobile_encoder = if (_streamMode.value == StreamMode.MJPEG)
-                    if (usingHardwareJpeg) "hw" else "sw" else null
+                mobile_encoder = if (_streamMode.value == StreamMode.MJPEG) {
+                    when {
+                        usingHardwareJpeg -> "hw"
+                        HardwareJpegEncoder.lastFailure != null ->
+                            "sw: ${HardwareJpegEncoder.lastFailure}"
+                        else -> "sw"
+                    }
+                } else null
             )
             }
         }
@@ -1045,6 +1051,9 @@ class CameraViewModel : ViewModel() {
             lastReportedSize = null
             nextFrameDeadlineNs = 0L
             limiterCap = -1
+            // A MediaCodec JPEG encoder is bound to one frame size, and a
+            // previous failure must not stop us retrying at a new resolution.
+            releaseHardwareJpeg()
             _settings.value = _settings.value.copy(activeSize = null)
 
             // Selector for ImageAnalysis (the stream that is sent to the PC)
@@ -1302,6 +1311,16 @@ class CameraViewModel : ViewModel() {
      * for the current binding so behaviour never regresses.
      */
     private fun encodeJpeg(nv21: ByteArray, width: Int, height: Int, quality: Int): ByteArray? {
+        // A MediaCodec encoder is built for one frame size. Rebinding at a
+        // different resolution must not reuse the old one: its input size check
+        // would reject every frame and silently disable the hardware path.
+        val current = hardwareJpeg
+        if (current != null && !current.matches(width, height)) {
+            current.release()
+            hardwareJpeg = null
+            hardwareJpegUnsupported = false
+        }
+
         if (hardwareJpeg == null && !hardwareJpegUnsupported) {
             hardwareJpeg = HardwareJpegEncoder.create(width, height, quality)
             if (hardwareJpeg == null) hardwareJpegUnsupported = true
