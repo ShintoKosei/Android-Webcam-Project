@@ -4,9 +4,10 @@ use crate::mjpeg::{self, MjpegEnd};
 use crate::vc::{cam_client_connected, is_cam_active, is_cam_running, push_frame, IncomingFrame};
 use ffmpeg_next as ff;
 use ffmpeg_sys_next as ffi;
-use image::{ImageFormat, RgbImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::ExtendedColorType;
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
+use std::ffi::{c_int, c_void, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -15,15 +16,25 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::ipc::{Channel, InvokeResponseBody};
+use zune_jpeg::JpegDecoder;
 
 static SENDER_RUNNING: AtomicBool = AtomicBool::new(false);
 static SENDER_STOPPING: AtomicBool = AtomicBool::new(false);
 static SENDER_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-static PREVIEW_FRAME_PENDING: AtomicU32 = AtomicU32::new(0);
-static PREVIEW_PENDING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+// Allow 2 frames in flight so Rust encoding and WebView decoding overlap
+// instead of running in strict lockstep (which capped 60 fps feeds to ~30 fps).
+const MAX_PREVIEW_IN_FLIGHT: u32 = 2;
+static PREVIEW_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+static PREVIEW_LAST_SENT_MS: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_MIN_VALID_ID: AtomicU32 = AtomicU32::new(1);
 static NEXT_PREVIEW_FRAME_ID: AtomicU32 = AtomicU32::new(1);
 static PREVIEW_ENABLED: AtomicBool = AtomicBool::new(false);
 static LAST_SENDER_END_REASON: Mutex<String> = Mutex::new(String::new());
+static STREAM_WIDTH: AtomicU32 = AtomicU32::new(0);
+static STREAM_HEIGHT: AtomicU32 = AtomicU32::new(0);
+// Per-operation deadline (epoch ms) checked by FFmpeg's AVIOInterruptCB so
+// stalled RTSP handshakes or half-open WiFi sockets never wedge stop_sender().
+static RTSP_IO_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
 const DECODER_NONE: u8 = 0;
 const DECODER_STARTING: u8 = 1;
 const DECODER_HARDWARE: u8 = 2;
@@ -251,73 +262,106 @@ pub fn sender_last_end_reason() -> String {
     LAST_SENDER_END_REASON.lock().unwrap().clone()
 }
 
+#[tauri::command]
+pub fn sender_stream_size() -> Option<(u32, u32)> {
+    let w = STREAM_WIDTH.load(Ordering::Relaxed);
+    let h = STREAM_HEIGHT.load(Ordering::Relaxed);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 fn set_sender_end_reason(reason: impl Into<String>) {
     *LAST_SENDER_END_REASON.lock().unwrap() = reason.into();
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Ensures sender state is always cleared even if a worker exits early or panics.
+struct SenderRunGuard;
+
+impl Drop for SenderRunGuard {
+    fn drop(&mut self) {
+        RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
+        STREAM_WIDTH.store(0, Ordering::Relaxed);
+        STREAM_HEIGHT.store(0, Ordering::Relaxed);
+        SENDER_RUNNING.store(false, Ordering::Release);
+        DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+    }
 }
 
 static mut HW_PIX_FMT: ffi::AVPixelFormat = ffi::AVPixelFormat::AV_PIX_FMT_NONE;
 
 struct UiFrame {
-    bgr_data: Vec<u8>,
+    rgb_data: Vec<u8>,
     width: u32,
     height: u32,
 }
 
-fn send_preview_frame(channel: &Channel<InvokeResponseBody>, jpeg: &[u8]) {
+fn preview_can_accept() -> bool {
     if !PREVIEW_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    let in_flight = PREVIEW_IN_FLIGHT.load(Ordering::Acquire);
+    if in_flight > 0 {
+        let last_sent = PREVIEW_LAST_SENT_MS.load(Ordering::Relaxed);
+        if now_ms().saturating_sub(last_sent) > 1500 {
+            PREVIEW_IN_FLIGHT.store(0, Ordering::Release);
+            return true;
+        }
+    }
+    in_flight < MAX_PREVIEW_IN_FLIGHT
+}
+
+fn send_preview_frame(channel: &Channel<InvokeResponseBody>, jpeg: &[u8]) {
+    if !preview_can_accept() {
         return;
     }
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let pending = PREVIEW_FRAME_PENDING.load(Ordering::Acquire);
-    let pending_since = PREVIEW_PENDING_SINCE_MS.load(Ordering::Relaxed);
-    if pending != 0 && now_ms.saturating_sub(pending_since) > 1500 {
-        let _ =
-            PREVIEW_FRAME_PENDING.compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Relaxed);
-    }
-
-    let frame_id = NEXT_PREVIEW_FRAME_ID.fetch_add(1, Ordering::Relaxed).max(1);
-    if PREVIEW_FRAME_PENDING
-        .compare_exchange(0, frame_id, Ordering::AcqRel, Ordering::Relaxed)
+    if PREVIEW_IN_FLIGHT
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            (n < MAX_PREVIEW_IN_FLIGHT).then_some(n + 1)
+        })
         .is_err()
     {
         return;
     }
-    PREVIEW_PENDING_SINCE_MS.store(now_ms, Ordering::Release);
+    let frame_id = NEXT_PREVIEW_FRAME_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    PREVIEW_LAST_SENT_MS.store(now_ms(), Ordering::Release);
 
-    // Prefix the binary JPEG with a small sequence id so an acknowledgement
-    // from an older connection cannot release a newer frame.
+    // Prefix the binary JPEG with a sequence id so stale acks from an older
+    // preview session cannot corrupt the in-flight counter.
     let mut payload = Vec::with_capacity(4 + jpeg.len());
     payload.extend_from_slice(&frame_id.to_le_bytes());
     payload.extend_from_slice(jpeg);
     if channel.send(InvokeResponseBody::Raw(payload)).is_err() {
-        let _ = PREVIEW_FRAME_PENDING.compare_exchange(
-            frame_id,
-            0,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
-        PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Release);
+        let _ = PREVIEW_IN_FLIGHT.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        });
     }
 }
 
 #[tauri::command]
 pub fn preview_frame_ack(frame_id: u32) {
-    if PREVIEW_FRAME_PENDING
-        .compare_exchange(frame_id, 0, Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
-    {
-        PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Release);
+    if frame_id < PREVIEW_MIN_VALID_ID.load(Ordering::Acquire) {
+        return;
     }
+    let _ = PREVIEW_IN_FLIGHT.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+        Some(n.saturating_sub(1))
+    });
 }
 
 #[tauri::command]
 pub fn refresh_preview_channel() {
-    PREVIEW_FRAME_PENDING.store(0, Ordering::Release);
-    PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Release);
+    PREVIEW_MIN_VALID_ID.store(
+        NEXT_PREVIEW_FRAME_ID.load(Ordering::Acquire),
+        Ordering::Release,
+    );
+    PREVIEW_IN_FLIGHT.store(0, Ordering::Release);
+    PREVIEW_LAST_SENT_MS.store(0, Ordering::Release);
 }
 
 #[tauri::command]
@@ -330,32 +374,25 @@ fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame>
     let (tx, rx) = sync_channel::<UiFrame>(1);
 
     thread::spawn(move || {
-        // Same ceiling as the MJPEG path: follow the user's cap, default 60.
-        let mut preview_gate = FpsGate::new(60);
+        let mut jpeg_buf = Vec::with_capacity(64 * 1024);
 
         while let Ok(frame) = rx.recv() {
-            if !PREVIEW_ENABLED.load(Ordering::Acquire) {
+            if !preview_can_accept() {
                 continue;
             }
 
-            if !preview_gate.allow() {
-                continue;
-            }
-
-            let mut rgb_bytes = frame.bgr_data;
-            for chunk in rgb_bytes.chunks_exact_mut(3) {
-                chunk.swap(0, 2);
-            }
-
-            if let Some(img_buffer) = RgbImage::from_raw(frame.width, frame.height, rgb_bytes) {
-                let mut jpeg_bytes = Cursor::new(Vec::new());
-                if img_buffer
-                    .write_to(&mut jpeg_bytes, ImageFormat::Jpeg)
-                    .is_ok()
-                {
-                    let jpeg = jpeg_bytes.into_inner();
-                    send_preview_frame(&channel, &jpeg);
-                }
+            jpeg_buf.clear();
+            let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 75);
+            if encoder
+                .encode(
+                    &frame.rgb_data,
+                    frame.width,
+                    frame.height,
+                    ExtendedColorType::Rgb8,
+                )
+                .is_ok()
+            {
+                send_preview_frame(&channel, &jpeg_buf);
             }
         }
     });
@@ -396,10 +433,11 @@ pub fn start_sender(
     SENDER_RUNNING.store(true, Ordering::Relaxed);
     CLIENT_FRAMES.store(0, Ordering::Relaxed);
     CLIENT_BYTES_RECEIVED.store(0, Ordering::Relaxed);
+    STREAM_WIDTH.store(0, Ordering::Relaxed);
+    STREAM_HEIGHT.store(0, Ordering::Relaxed);
     *LAST_METRICS_SAMPLE.lock().unwrap() = None;
     set_sender_end_reason("running");
-    PREVIEW_FRAME_PENDING.store(0, Ordering::Relaxed);
-    PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
+    refresh_preview_channel();
     HW_DECODE_FAILED_THIS_SESSION.store(false, Ordering::Relaxed);
 
     let handle = thread::spawn(move || match source {
@@ -412,11 +450,11 @@ pub fn start_sender(
 
 #[tauri::command]
 pub fn stop_sender() {
-    SENDER_RUNNING.store(false, Ordering::Relaxed);
+    SENDER_RUNNING.store(false, Ordering::Release);
+    RTSP_IO_DEADLINE_MS.store(1, Ordering::Relaxed);
     DECODER_MODE.store(DECODER_NONE, Ordering::Release);
     set_sender_end_reason("stop requested by client");
-    PREVIEW_FRAME_PENDING.store(0, Ordering::Relaxed);
-    PREVIEW_PENDING_SINCE_MS.store(0, Ordering::Relaxed);
+    refresh_preview_channel();
     if SENDER_STOPPING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -433,6 +471,7 @@ pub fn stop_sender() {
 // --- MJPEG path ---
 
 fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
+    let _guard = SenderRunGuard;
     DECODER_MODE.store(DECODER_NONE, Ordering::Release);
     println!("sender: connecting to MJPEG at {url}");
 
@@ -442,11 +481,7 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
     // a feed that goes silent for several seconds ends with a reason, rather
     // than leaving this thread stuck in a read and wedging stop_sender().
     let mut gate = FpsGate::new(0);
-    // The preview gets its own ceiling. Drawing it costs a JPEG decode plus a
-    // canvas blit in the WebView, so it does not need to track every frame the
-    // phone can produce - but the old hardcoded 66 ms cap (~15 fps) made a 60 fps
-    // stream look broken. Follow the user's cap, defaulting to 60.
-    let mut preview_gate = FpsGate::new(60);
+    let mut frame_index: u64 = 0;
 
     let end = tauri::async_runtime::block_on(mjpeg::run_session(
         &url,
@@ -460,16 +495,24 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
                 return;
             }
             CLIENT_FRAMES.fetch_add(1, Ordering::Relaxed);
+            if frame_index % 30 == 0 || STREAM_WIDTH.load(Ordering::Relaxed) == 0 {
+                let mut dec = JpegDecoder::new(&jpeg);
+                if dec.decode_headers().is_ok() {
+                    if let Some((w, h)) = dec.dimensions() {
+                        STREAM_WIDTH.store(w as u32, Ordering::Relaxed);
+                        STREAM_HEIGHT.store(h as u32, Ordering::Relaxed);
+                    }
+                }
+            }
+            frame_index = frame_index.wrapping_add(1);
             if is_cam_running() && is_cam_active() && cam_client_connected() {
                 push_frame(IncomingFrame::Jpeg(jpeg.clone()));
             }
 
-            // The acknowledgement in preview.jsx already keeps at most one
-            // full-size frame in flight to the WebView, so this only has to stop
-            // the queue being fed faster than the UI can draw.
-            if preview_gate.allow() {
-                send_preview_frame(&on_frame, &jpeg);
-            }
+            // Backpressure is controlled by MAX_PREVIEW_IN_FLIGHT + preview_frame_ack,
+            // so no extra 60 fps gate is needed here (a second gate dropped jittery
+            // frames from a 60 fps stream).
+            send_preview_frame(&on_frame, &jpeg);
         },
     ));
 
@@ -484,7 +527,6 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
             set_sender_end_reason(reason);
         }
     }
-    SENDER_RUNNING.store(false, Ordering::Release);
 }
 
 // --- RTSP path ---
@@ -573,6 +615,58 @@ unsafe fn try_attach_hw(
     Ok(())
 }
 
+unsafe extern "C" fn rtsp_interrupt_cb(_opaque: *mut c_void) -> c_int {
+    if !SENDER_RUNNING.load(Ordering::Relaxed) {
+        return 1;
+    }
+    let deadline = RTSP_IO_DEADLINE_MS.load(Ordering::Relaxed);
+    if deadline != 0 && now_ms() >= deadline {
+        return 1;
+    }
+    0
+}
+
+fn open_rtsp_input_interruptible(
+    url: &str,
+    opts: ff::Dictionary,
+) -> Result<ff::format::context::Input, ff::Error> {
+    let c_url = CString::new(url).map_err(|_| ff::Error::InvalidData)?;
+    unsafe {
+        let mut ps = ffi::avformat_alloc_context();
+        if ps.is_null() {
+            return Err(ff::Error::Bug);
+        }
+        (*ps).interrupt_callback = ffi::AVIOInterruptCB {
+            callback: Some(rtsp_interrupt_cb),
+            opaque: ptr::null_mut(),
+        };
+
+        let mut opts_ptr = opts.disown();
+        let open_ret = ffi::avformat_open_input(
+            &mut ps,
+            c_url.as_ptr(),
+            ptr::null(),
+            &mut opts_ptr,
+        );
+        // Reclaim any unconsumed options so they are freed cleanly.
+        let _ = ff::Dictionary::own(opts_ptr);
+        if open_ret < 0 {
+            if !ps.is_null() {
+                ffi::avformat_free_context(ps);
+            }
+            return Err(ff::Error::from(open_ret));
+        }
+
+        let info_ret = ffi::avformat_find_stream_info(ps, ptr::null_mut());
+        if info_ret < 0 {
+            ffi::avformat_close_input(&mut ps);
+            return Err(ff::Error::from(info_ret));
+        }
+
+        Ok(ff::format::context::Input::wrap(ps))
+    }
+}
+
 fn open_rtsp_stream(
     url: &str,
     use_hw: &mut bool,
@@ -589,27 +683,28 @@ fn open_rtsp_stream(
 
     opts.set("rtsp_transport", "tcp");
 
-    // Bound the handshake and every later read, in microseconds.
-    //
-    // FFmpeg 7 renamed the RTSP socket timeout from stimeout to timeout, so the
-    // old stimeout below was silently ignored by this build and a stalled
-    // handshake kept avformat_open_input blocked forever. The sender thread then
-    // never joined, SENDER_STOPPING stayed set, and every subsequent connect was
-    // refused with "previous phone feed is still stopping" until the app was
-    // restarted. rw_timeout covers the AVIO layer as well.
+    // Bound the handshake and every later read, in microseconds, and back it
+    // with AVIOInterruptCB so stop_sender() or a half-open WiFi restart never
+    // leaves avformat_open_input / av_read_frame wedged.
     opts.set("timeout", "2000000");
     opts.set("rw_timeout", "2000000");
+    opts.set("fflags", "nobuffer");
+    opts.set("flags", "low_delay");
 
-    let ictx = ff::format::input_with_dictionary(url, opts)?;
+    RTSP_IO_DEADLINE_MS.store(now_ms() + 5000, Ordering::Relaxed);
+    let ictx = open_rtsp_input_interruptible(url, opts);
+    RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
+    let ictx = ictx?;
 
     let video_stream = ictx
         .streams()
         .best(ff::media::Type::Video)
-        .expect("no video stream in RTSP source");
+        .ok_or(ff::Error::StreamNotFound)?;
     let video_stream_index = video_stream.index();
     let codec_params = video_stream.parameters();
 
-    let decoder_codec = ff::decoder::find(codec_params.id()).expect("no H.264 decoder available");
+    let decoder_codec =
+        ff::decoder::find(codec_params.id()).ok_or(ff::Error::DecoderNotFound)?;
 
     let context = ff::codec::context::Context::from_parameters(codec_params)?;
     let mut decoder = context.decoder().video()?;
@@ -639,6 +734,61 @@ fn open_rtsp_stream(
     Ok((ictx, video_stream_index, decoder, active_hwaccel))
 }
 
+struct SwsSlot {
+    ctx: ff::software::scaling::Context,
+    src_fmt: ff::format::Pixel,
+    src_w: u32,
+    src_h: u32,
+    dst_fmt: ff::format::Pixel,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+impl SwsSlot {
+    fn ensure<'a>(
+        slot: &'a mut Option<SwsSlot>,
+        src_fmt: ff::format::Pixel,
+        src_w: u32,
+        src_h: u32,
+        dst_fmt: ff::format::Pixel,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<&'a mut ff::software::scaling::Context, ff::Error> {
+        let needs_rebuild = match slot {
+            Some(s) => {
+                s.src_fmt != src_fmt
+                    || s.src_w != src_w
+                    || s.src_h != src_h
+                    || s.dst_fmt != dst_fmt
+                    || s.dst_w != dst_w
+                    || s.dst_h != dst_h
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let ctx = ff::software::scaling::Context::get(
+                src_fmt,
+                src_w,
+                src_h,
+                dst_fmt,
+                dst_w,
+                dst_h,
+                ff::software::scaling::Flags::FAST_BILINEAR,
+            )?;
+            *slot = Some(SwsSlot {
+                ctx,
+                src_fmt,
+                src_w,
+                src_h,
+                dst_fmt,
+                dst_w,
+                dst_h,
+            });
+        }
+        Ok(&mut slot.as_mut().unwrap().ctx)
+    }
+}
+
 /// Size the preview is scaled to before it is encoded for the WebView.
 ///
 /// The canvas never shows more than ~1280x720 worth of pixels, so encoding more
@@ -658,18 +808,23 @@ fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
 }
 
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
-    ff::init().expect("ffmpeg init failed");
+    let _guard = SenderRunGuard;
+    if let Err(err) = ff::init() {
+        set_sender_end_reason(format!("ffmpeg init failed: {err}"));
+        return;
+    }
     let mut use_hw = HW_DECODE_ENABLED.load(Ordering::Relaxed)
         && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
 
-    // Two conversion targets: the preview (downscaled, see preview_dimensions)
-    // and the virtual camera (must stay at the stream's native size).
-    let mut sws_preview: Option<ff::software::scaling::Context> = None;
-    let mut sws_full: Option<ff::software::scaling::Context> = None;
     let mut gate = FpsGate::new(0);
     let ui_tx = spawn_ui_encoder(on_frame);
 
     'reconnect: while SENDER_RUNNING.load(Ordering::Relaxed) {
+        // Fresh scalers on every reconnect so a resolution/format switch on
+        // the phone never feeds mismatched frames into an old sws context.
+        let mut sws_preview: Option<SwsSlot> = None;
+        let mut sws_full: Option<SwsSlot> = None;
+
         // The phone starts the RTSP listener asynchronously after an activity
         // lease arrives. After a full camera release, it can take longer than
         // a few quick connection attempts to reopen, so keep trying until the
@@ -685,7 +840,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     set_sender_end_reason(format!("RTSP connect pending: {error}"));
                     // Check the stop flag in short intervals so user-initiated
                     // shutdown stays responsive while retrying.
-                    for _ in 0..10 {
+                    for _ in 0..5 {
                         if !SENDER_RUNNING.load(Ordering::Acquire) {
                             break 'reconnect;
                         }
@@ -704,35 +859,41 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             active_hwaccel.map(hwaccel_name).unwrap_or("software")
         );
 
-        for (stream, packet) in ictx.packets() {
+        let mut decoded_any_frame = false;
+        let mut packet = ff::Packet::empty();
+        while SENDER_RUNNING.load(Ordering::Relaxed) {
+            RTSP_IO_DEADLINE_MS.store(now_ms() + 4000, Ordering::Relaxed);
+            let read_res = packet.read(&mut ictx);
+            RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
+            if read_res.is_err() {
+                break;
+            }
             if !SENDER_RUNNING.load(Ordering::Relaxed) {
                 break 'reconnect;
             }
-            if stream.index() != video_stream_index {
+            if packet.stream() != video_stream_index {
                 continue;
             }
             CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
 
             if let Err(error) = decoder.send_packet(&packet) {
-                if use_hw {
+                if use_hw && !decoded_any_frame {
                     println!(
-                        "sender: {} rejected a video packet ({error}); falling back to software",
+                        "sender: {} rejected initial video packet ({error}); falling back to software",
                         active_hwaccel.map(hwaccel_name).unwrap_or("hardware")
                     );
                     HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                     use_hw = false;
                     DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
-                    sws_preview = None;
-                    sws_full = None;
-                    continue 'reconnect;
                 } else {
-                    println!("sender: software decode failed too — not a hw issue, giving up");
-                    break 'reconnect;
+                    println!("sender: RTSP decode error ({error}); reconnecting");
                 }
+                continue 'reconnect;
             }
 
             let mut decoded_frame = ff::util::frame::Video::empty();
             while decoder.receive_frame(&mut decoded_frame).is_ok() {
+                decoded_any_frame = true;
                 // The decoder must still consume every packet, but the colour
                 // conversion, virtual camera push and preview encode below are
                 // skipped for frames above the configured cap.
@@ -757,8 +918,6 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                         HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                         use_hw = false;
                         DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
-                        sws_preview = None;
-                        sws_full = None;
                         continue 'reconnect;
                     }
                     &sw_frame
@@ -767,73 +926,75 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 };
 
                 let (width, height) = (source_frame.width(), source_frame.height());
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                STREAM_WIDTH.store(width, Ordering::Relaxed);
+                STREAM_HEIGHT.store(height, Ordering::Relaxed);
                 let need_cam = is_cam_running() && is_cam_active() && cam_client_connected();
 
-                // The preview is a canvas in the WebView, not a recording: it is
-                // displayed far smaller than the stream. Re-encoding a full 1080p
-                // frame to JPEG on one thread costs 30-50 ms, which would cap the
-                // preview at 20-30 fps no matter what the phone sends. Letting
-                // sws_scale do the downscale is nearly free, so the encoder only
-                // ever sees the preview-sized image.
-                let (preview_w, preview_h) = preview_dimensions(width, height);
-
-                if sws_preview.is_none() {
-                    sws_preview = Some(
-                        ff::software::scaling::Context::get(
-                            source_frame.format(),
-                            width,
-                            height,
-                            ff::format::Pixel::BGR24,
-                            preview_w,
-                            preview_h,
-                            ff::software::scaling::Flags::BILINEAR,
-                        )
-                        .expect("failed to build sws scaling context"),
-                    );
-                }
-
                 if need_cam {
-                    if sws_full.is_none() {
-                        sws_full = Some(
-                            ff::software::scaling::Context::get(
-                                source_frame.format(),
-                                width,
-                                height,
-                                ff::format::Pixel::BGR24,
-                                width,
-                                height,
-                                ff::software::scaling::Flags::BILINEAR,
-                            )
-                            .expect("failed to build sws scaling context"),
-                        );
+                    match SwsSlot::ensure(
+                        &mut sws_full,
+                        source_frame.format(),
+                        width,
+                        height,
+                        ff::format::Pixel::BGR24,
+                        width,
+                        height,
+                    ) {
+                        Ok(sws) => {
+                            let mut bgr_frame = ff::util::frame::Video::empty();
+                            if sws.run(source_frame, &mut bgr_frame).is_ok() {
+                                push_frame(IncomingFrame::RawBgr {
+                                    data: bgr_frame.data(0).to_vec(),
+                                    width,
+                                    height,
+                                });
+                            } else {
+                                sws_full = None;
+                            }
+                        }
+                        Err(err) => println!("sender: failed to build full sws context: {err}"),
                     }
-                    let mut bgr_frame = ff::util::frame::Video::empty();
-                    sws_full
-                        .as_mut()
-                        .unwrap()
-                        .run(source_frame, &mut bgr_frame)
-                        .expect("sws_scale failed");
-                    push_frame(IncomingFrame::RawBgr(bgr_frame.data(0).to_vec()));
                 }
 
-                if PREVIEW_ENABLED.load(Ordering::Acquire) {
-                    let mut bgr_frame = ff::util::frame::Video::empty();
-                    sws_preview
-                        .as_mut()
-                        .unwrap()
-                        .run(source_frame, &mut bgr_frame)
-                        .expect("sws_scale failed");
-                    let _ = ui_tx.try_send(UiFrame {
-                        bgr_data: bgr_frame.data(0).to_vec(),
-                        width: preview_w,
-                        height: preview_h,
-                    });
+                if preview_can_accept() {
+                    let (preview_w, preview_h) = preview_dimensions(width, height);
+                    match SwsSlot::ensure(
+                        &mut sws_preview,
+                        source_frame.format(),
+                        width,
+                        height,
+                        ff::format::Pixel::RGB24,
+                        preview_w,
+                        preview_h,
+                    ) {
+                        Ok(sws) => {
+                            let mut rgb_frame = ff::util::frame::Video::empty();
+                            if sws.run(source_frame, &mut rgb_frame).is_ok() {
+                                let _ = ui_tx.try_send(UiFrame {
+                                    rgb_data: rgb_frame.data(0).to_vec(),
+                                    width: preview_w,
+                                    height: preview_h,
+                                });
+                            } else {
+                                sws_preview = None;
+                            }
+                        }
+                        Err(err) => println!("sender: failed to build preview sws context: {err}"),
+                    }
                 }
             }
         }
         if SENDER_RUNNING.load(Ordering::Acquire) {
             set_sender_end_reason("RTSP stream ended; reconnecting");
-            thread::sleep(Duration::from_millis(250));
+            for _ in 0..3 {
+                if !SENDER_RUNNING.load(Ordering::Acquire) {
+                    break 'reconnect;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
         }
     }
 
@@ -842,6 +1003,42 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
     } else {
         set_sender_end_reason("stop requested by client");
     }
-    SENDER_RUNNING.store(false, Ordering::Relaxed);
-    DECODER_MODE.store(DECODER_NONE, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtsp_interrupt_aborts_when_stopped_or_past_deadline() {
+        SENDER_RUNNING.store(false, Ordering::Relaxed);
+        RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
+        assert_eq!(unsafe { rtsp_interrupt_cb(ptr::null_mut()) }, 1);
+
+        SENDER_RUNNING.store(true, Ordering::Relaxed);
+        RTSP_IO_DEADLINE_MS.store(now_ms() + 60_000, Ordering::Relaxed);
+        assert_eq!(unsafe { rtsp_interrupt_cb(ptr::null_mut()) }, 0);
+
+        RTSP_IO_DEADLINE_MS.store(1, Ordering::Relaxed);
+        assert_eq!(unsafe { rtsp_interrupt_cb(ptr::null_mut()) }, 1);
+
+        SENDER_RUNNING.store(false, Ordering::Relaxed);
+        RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn preview_ack_ignores_stale_session_ids() {
+        NEXT_PREVIEW_FRAME_ID.store(10, Ordering::Relaxed);
+        refresh_preview_channel();
+        PREVIEW_IN_FLIGHT.store(2, Ordering::Relaxed);
+
+        // Stale frame id from before refresh must not decrement in-flight count.
+        preview_frame_ack(9);
+        assert_eq!(PREVIEW_IN_FLIGHT.load(Ordering::Relaxed), 2);
+
+        preview_frame_ack(10);
+        assert_eq!(PREVIEW_IN_FLIGHT.load(Ordering::Relaxed), 1);
+
+        refresh_preview_channel();
+    }
 }

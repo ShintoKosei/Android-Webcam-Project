@@ -58,6 +58,10 @@ export default {
     flashOn: "Turn on Flash",
     flashOff: "Turn off Flash",
     resolution: "Resolution",
+    landscape: "Landscape",
+    portrait: "Portrait",
+    orientationHint:
+      "Portrait outputs a 9:16 resolution (width and height swapped) and rotates the phone's frame 90°. The virtual camera is recreated at the new size, so other apps may need to pick it again.",
     frameRate: "Frame rate",
     frameRateAutoHint:
       "Auto follows the phone. Lower values also cap the phone's capture rate, cutting heat and bandwidth.",

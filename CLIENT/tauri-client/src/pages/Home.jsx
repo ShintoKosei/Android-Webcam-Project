@@ -9,6 +9,21 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import Preview from "../components/preview";
 import { useI18n } from "../i18n";
 
+/**
+ * Parses a "1920x1080" string into { width, height }, falling back to `prev`
+ * when the stored value is missing or malformed. Only landscape values are
+ * persisted; the portrait camera is derived from it at runtime.
+ */
+function parseResolution(value, prev) {
+  const [width, height] = String(value ?? "")
+    .split("x")
+    .map(Number);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return prev;
+  }
+  return { width, height };
+}
+
 function Home() {
   const { t, language, setLanguage } = useI18n();
 
@@ -90,6 +105,10 @@ function Home() {
 
   const [virtualCamActive, setVirtualCamActive] = useState(false);
   const [streamData, setStreamData] = useState({ width: 1280, height: 720 });
+  // Orientation of the virtual camera's output. The phone always streams in
+  // its sensor's landscape orientation; a portrait camera is produced here by
+  // swapping the dimensions and rotating every frame 90°.
+  const [orientation, setOrientation] = useState("landscape");
 
   const [showControls, setShowControls] = useState(false);
   const [resolutions, setResolutions] = useState([]);
@@ -140,7 +159,6 @@ function Home() {
   const lastCameraUseRef = useRef(null);
   const lastStableCameraUseRef = useRef(false);
   const lastFeedDemandRef = useRef(null);
-  const skipInitialResolutionRestartRef = useRef(true);
   const previewTimerRef = useRef(null);
   const activityClientIdRef = useRef(null);
   const activityBaseRef = useRef(null);
@@ -172,13 +190,6 @@ function Home() {
   }, []);
 
   useEffect(() => {
-    invoke("init_cam", { on: true, height: 720, width: 1280 }).catch((error) => {
-      console.error("Failed to initialize virtual camera:", error);
-      updateStatus("status.vcFailed", "error");
-    });
-  }, []);
-
-  useEffect(() => {
     const loadPreferences = async () => {
       try {
         const store = await load("settings.json", { autoSave: false });
@@ -190,6 +201,14 @@ function Home() {
         }
         const savedShowStats = await store.get("showStats");
         if (typeof savedShowStats === "boolean") setShowStats(savedShowStats);
+        const savedOrientation = await store.get("orientation");
+        if (savedOrientation === "portrait" || savedOrientation === "landscape") {
+          setOrientation(savedOrientation);
+        }
+        const savedCameraResolution = await store.get("cameraResolution");
+        if (typeof savedCameraResolution === "string") {
+          setStreamData((prev) => parseResolution(savedCameraResolution, prev));
+        }
         const savedFrameRate = await store.get("frameRate");
         if (typeof savedFrameRate === "number" && savedFrameRate >= 0) {
           setFrameRate(savedFrameRate);
@@ -258,6 +277,30 @@ function Home() {
         .catch((e) => console.error("Could not save stats visibility setting:", e));
     }
   }, [showStats, preferencesLoaded]);
+
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("orientation", orientation)
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save camera orientation:", e));
+    }
+  }, [orientation, preferencesLoaded]);
+
+  // Remember the phone's capture size (always landscape), so the virtual camera
+  // comes back at the same size next launch instead of 720p.
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("cameraResolution", `${streamData.width}x${streamData.height}`)
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save camera resolution:", e));
+    }
+  }, [streamData.width, streamData.height, preferencesLoaded]);
 
   // The cap lives in Rust so it applies to whichever sender session is
   // running and can change mid-stream without restarting the feed.
@@ -371,17 +414,28 @@ function Home() {
     handleResolution();
   }, [deviceSettings.resolution_str]);
 
+  // What the virtual camera advertises to other applications. `streamData` is
+  // the phone's own (landscape) capture size; portrait swaps it and asks the
+  // backend to rotate every frame. `camFps` uses the selected cap or 60 fps
+  // in Auto mode so DirectShow never caps a 60 fps phone feed down to 30 fps.
+  const camWidth = orientation === "portrait" ? streamData.height : streamData.width;
+  const camHeight = orientation === "portrait" ? streamData.width : streamData.height;
+  const camRotation = orientation === "portrait" ? 90 : 0;
+  const camFps = frameRate > 0 ? frameRate : 60;
+
   useEffect(() => {
-    const applyResolutionChange = async () => {
-      if (skipInitialResolutionRestartRef.current) {
-        skipInitialResolutionRestartRef.current = false;
-        return;
-      }
-      await invoke("init_cam", { on: false, height: streamData.height, width: streamData.width });
-      await invoke("init_cam", { on: true, height: streamData.height, width: streamData.width });
-    };
-    applyResolutionChange();
-  }, [streamData.width, streamData.height]);
+    if (!preferencesLoaded) return;
+    invoke("init_cam", {
+      on: true,
+      height: camHeight,
+      width: camWidth,
+      rotation: camRotation,
+      fps: camFps,
+    }).catch((error) => {
+      console.error("Failed to initialize or reconfigure the virtual camera:", error);
+      updateStatus("status.vcFailed", "error");
+    });
+  }, [preferencesLoaded, camWidth, camHeight, camRotation, camFps]);
 
   // Pull from the phone only while Softcam has a consumer or the user has
   // explicitly enabled the short preview window.
@@ -452,6 +506,16 @@ function Home() {
         }
         const nativeFeedRunning = await invoke("sender_is_running").catch(() => false);
         if (disposed || phoneDisconnectingRef.current) return;
+        if (nativeFeedRunning) {
+          const actualSize = await invoke("sender_stream_size").catch(() => null);
+          if (!disposed && Array.isArray(actualSize) && actualSize[0] > 0 && actualSize[1] > 0) {
+            setStreamData((prev) =>
+              prev.width === actualSize[0] && prev.height === actualSize[1]
+                ? prev
+                : { width: actualSize[0], height: actualSize[1] },
+            );
+          }
+        }
         if (config?.source === "rtsp" && (feedActiveRef.current || nativeFeedRunning)) {
           const mode = await invoke("sender_decoder_mode").catch(() => "starting");
           setDecoderMode(mode);
@@ -985,6 +1049,12 @@ function Home() {
       const response = await fetchUrl(`${base}/control?${query}`);
       if (response.ok) {
         showToast(msg ?? t("toast.commandSent"));
+        try {
+          const updated = await response.json();
+          if (updated && typeof updated === "object" && typeof updated.resolution_str === "string") {
+            setDeviceSettings(updated);
+          }
+        } catch (_) { }
       }
       // Removed initializeDeviceSync() call here to prevent duplicate interval execution
     } catch (err) {
@@ -1455,27 +1525,56 @@ function Home() {
                     {t("controls.resolution")}
                   </span>
                   <span className="text-[9px] text-brand-400 font-mono">
-                    {deviceSettings?.resolution_str || t("common.loading")}
+                    {camWidth}×{camHeight}
                   </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {[
+                    { key: "landscape", label: t("controls.landscape") },
+                    { key: "portrait", label: t("controls.portrait") },
+                  ].map((option) => (
+                    <button
+                      key={option.key}
+                      type="button"
+                      onClick={() => setOrientation(option.key)}
+                      aria-pressed={orientation === option.key}
+                      className={`py-1.5 rounded-lg text-xs border transition-all ${
+                        orientation === option.key
+                          ? "border-brand-500/60 bg-brand-500/15 text-slate-100"
+                          : "border-slate-700 text-slate-400 hover:border-brand-500/40 hover:text-slate-200"
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
                 </div>
                 <select
                   value={deviceSettings?.resolution_str || ""}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    senderRetryCountRef.current = 0;
+                    senderRetryBlockedRef.current = false;
+                    senderRetryAtRef.current = 0;
                     sendControl(
                       `resolution_str=${encodeURIComponent(e.target.value)}`,
                       t("toast.resolution", { value: e.target.value }),
                       "resolution",
                       `${e.target.value}`,
-                    )
-                  }
+                    );
+                  }}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-300 outline-none focus:ring-1 focus:ring-brand-500"
                 >
-                  {resolutions.map((res) => (
-                    <option key={res} value={res}>
-                      {res}
-                    </option>
-                  ))}
+                  {resolutions.map((res) => {
+                    const [w, h] = res.split("x");
+                    return (
+                      <option key={res} value={res}>
+                        {orientation === "portrait" ? `${h}×${w}` : `${w}×${h}`}
+                      </option>
+                    );
+                  })}
                 </select>
+                <p className="text-[9px] leading-relaxed text-slate-500">
+                  {t("controls.orientationHint")}
+                </p>
               </div>
 
               <div className="space-y-1.5">
@@ -1491,6 +1590,9 @@ function Home() {
                   value={frameRate}
                   onChange={(e) => {
                     const fps = Number(e.target.value);
+                    senderRetryCountRef.current = 0;
+                    senderRetryBlockedRef.current = false;
+                    senderRetryAtRef.current = 0;
                     setFrameRate(fps);
                     // Send the same cap to the phone, so it stops capturing and
                     // encoding frames this client would only throw away.
@@ -1775,13 +1877,13 @@ function Home() {
         </aside>
 
         {/* Main */}
-        <main className="flex-1 relative flex flex-col bg-[#020617]">
+        <main className="flex-1 min-h-0 overflow-hidden relative flex flex-col bg-[#020617]">
           <div className="absolute top-0 left-0 w-full h-full overflow-hidden pointer-events-none">
             <div className="absolute -top-24 -right-24 w-96 h-96 bg-brand-600/10 rounded-full blur-[120px]"></div>
             <div className="absolute -bottom-24 -left-24 w-96 h-96 bg-emerald-600/5 rounded-full blur-[120px]"></div>
           </div>
 
-          <div className="flex-1 flex items-center justify-center p-8">
+          <div className="flex-1 min-h-0 flex items-center justify-center p-8">
             <div
               id="placeholder"
               className={`${isConnected || vc || previewActive ? "hidden" : "grid"} w-full max-w-2xl grid-cols-1 sm:grid-cols-[1fr_auto] items-center gap-8`}
@@ -1852,11 +1954,12 @@ function Home() {
                 showPreview={previewActive}
                 previewExpired={isConnected && !previewActive}
                 onFrameReceived={() => setStatus({ key: "status.previewActive", vars: null, state: "active" })}
-                width={streamData.width}
-                height={streamData.height}
+                width={camWidth}
+                height={camHeight}
                 frameHandlerRef={previewHandlerRef}
                 flipH={flipH}
                 flipV={flipV}
+                orientation={orientation}
               />
             </div>
             {isConnected && (

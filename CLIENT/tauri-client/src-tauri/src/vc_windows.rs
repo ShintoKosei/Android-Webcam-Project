@@ -1,14 +1,23 @@
 // virtual - cam file
 use std::os::raw::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::sync::{Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use zune_jpeg::JpegDecoder;
 
 static CAM_RUNNING: AtomicBool = AtomicBool::new(false);
 static CAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+#[derive(Clone, Copy, PartialEq)]
+struct CamConfig {
+    width: u32,
+    height: u32,
+    rotation: u32,
+    fps_tenths: u32,
+}
+static ACTIVE_CAM_CONFIG: Mutex<Option<CamConfig>> = Mutex::new(None);
+static CAM_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 /// How long a real frame keeps being re-sent when the phone feed goes quiet,
 /// before the "no phone feed" card takes over.
@@ -22,12 +31,20 @@ const IDLE_CARD_INTERVAL: Duration = Duration::from_millis(33);
 /// What sender.rs hands off, depending on which source it read from.
 /// MJPEG frames arrive already-encoded and still need a JPEG decode here.
 /// RTSP frames arrive already-decoded (by ffmpeg) and go straight to softcam.
+/// Both carry their real size, because the phone's stream and the virtual
+/// camera's resolution are now allowed to differ (portrait camera, or a camera
+/// smaller than the stream).
 pub enum IncomingFrame {
     Jpeg(Vec<u8>),
-    RawBgr(Vec<u8>),
+    RawBgr {
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
 }
 
 static LATEST_FRAME: Mutex<Option<IncomingFrame>> = Mutex::new(None);
+static LATEST_FRAME_CV: Condvar = Condvar::new();
 
 pub fn is_cam_running() -> bool {
     CAM_RUNNING.load(Ordering::Relaxed)
@@ -67,28 +84,28 @@ unsafe extern "system" {
 /// form its source naturally produces. Overwrites rather than queues.
 pub fn push_frame(frame: IncomingFrame) {
     *LATEST_FRAME.lock().unwrap() = Some(frame);
+    LATEST_FRAME_CV.notify_one();
 }
 
-fn decode_jpeg_to_bgr(jpeg_bytes: &[u8], width: u32, height: u32, out: &mut [u8]) -> bool {
+/// Decodes a JPEG into a fresh BGR buffer, returning it together with its real
+/// size. The size is the phone's, which is not necessarily the camera's: the
+/// caller fits it into the camera buffer afterwards.
+fn decode_jpeg_to_bgr(jpeg_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut decoder = JpegDecoder::new(jpeg_bytes);
-    let Ok(pixels) = decoder.decode() else {
-        return false;
-    };
-
-    let Some((dec_w, dec_h)) = decoder.dimensions() else {
-        return false;
-    };
-    if dec_w as u32 != width || dec_h as u32 != height {
-        return false;
+    let pixels = decoder.decode().ok()?;
+    let (dec_w, dec_h) = decoder.dimensions()?;
+    if dec_w == 0 || dec_h == 0 || pixels.len() < dec_w * dec_h * 3 {
+        return None;
     }
 
-    for (src, dst) in pixels.chunks_exact(3).zip(out.chunks_exact_mut(3)) {
+    let mut bgr = vec![0u8; dec_w * dec_h * 3];
+    for (src, dst) in pixels.chunks_exact(3).zip(bgr.chunks_exact_mut(3)) {
         dst[0] = src[2]; // b
         dst[1] = src[1]; // g
         dst[2] = src[0]; // r
     }
 
-    true
+    Some((bgr, dec_w as u32, dec_h as u32))
 }
 
 // Small embedded 5x7 font keeps the idle card self-contained and available
@@ -207,32 +224,71 @@ fn idle_frame(width: u32, height: u32, active: bool) -> Vec<u8> {
 }
 
 #[tauri::command]
-pub fn init_cam(on: bool, height: u32, width: u32) {
-    println!("Cam Init {}", on);
+pub fn init_cam(
+    on: bool,
+    height: u32,
+    width: u32,
+    rotation: Option<u32>,
+    fps: Option<f32>,
+) {
+    let _lifecycle = CAM_LIFECYCLE.lock().unwrap();
+    let rotation = rotation.unwrap_or(0) % 360;
+    let frame_rate = fps
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(60.0)
+        .clamp(1.0, 240.0);
+    let desired = CamConfig {
+        width,
+        height,
+        rotation,
+        fps_tenths: (frame_rate * 10.0).round() as u32,
+    };
+    println!(
+        "Cam Init {} ({}x{} @ {:.1} fps, rot {})",
+        on, width, height, frame_rate, rotation
+    );
+
     if on {
-        if CAM_RUNNING.load(Ordering::Relaxed) {
+        if CAM_RUNNING.load(Ordering::Acquire)
+            && *ACTIVE_CAM_CONFIG.lock().unwrap() == Some(desired)
+        {
             return;
         }
-        CAM_RUNNING.store(true, Ordering::Relaxed);
+        // Stop any running camera first so rapid shape/FPS changes cannot race.
+        if CAM_RUNNING.load(Ordering::Acquire) {
+            CAM_RUNNING.store(false, Ordering::Release);
+            LATEST_FRAME_CV.notify_all();
+            if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
+                let _ = handle.join();
+            }
+        }
+        *ACTIVE_CAM_CONFIG.lock().unwrap() = Some(desired);
+        CAM_RUNNING.store(true, Ordering::Release);
         let handle = std::thread::spawn(move || {
-            start_cam(height, width);
+            start_cam(height, width, rotation, frame_rate);
         });
         *CAM_THREAD.lock().unwrap() = Some(handle);
     } else {
-        CAM_RUNNING.store(false, Ordering::Relaxed);
+        CAM_RUNNING.store(false, Ordering::Release);
+        LATEST_FRAME_CV.notify_all();
         if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
-            handle.join().unwrap();
+            let _ = handle.join();
         }
+        *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
     }
 }
 
-fn start_cam(height: u32, width: u32) {
-    println!("Cam loop started");
+fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
+    println!(
+        "Cam loop started ({}x{} @ {:.1} fps, rotation {rotation})",
+        width, height, frame_rate
+    );
 
-    let cam = unsafe { scCreateCamera(width as i32, height as i32, 30.0) };
+    let cam = unsafe { scCreateCamera(width as i32, height as i32, frame_rate) };
     if cam.is_null() {
         eprintln!("softcam: failed to create virtual camera");
-        CAM_RUNNING.store(false, Ordering::Relaxed);
+        CAM_RUNNING.store(false, Ordering::Release);
+        *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
         return;
     }
 
@@ -263,11 +319,23 @@ fn start_cam(height: u32, width: u32) {
                 .unwrap_or_else(Instant::now);
         }
         if !now_connected {
-            LATEST_FRAME.lock().unwrap().take();
-            thread::sleep(Duration::from_millis(20));
+            let guard = LATEST_FRAME.lock().unwrap();
+            let (mut guard, _) = LATEST_FRAME_CV
+                .wait_timeout(guard, Duration::from_millis(20))
+                .unwrap();
+            guard.take();
             continue;
         }
-        let frame = LATEST_FRAME.lock().unwrap().take();
+        let frame = {
+            let mut guard = LATEST_FRAME.lock().unwrap();
+            if guard.is_none() && CAM_RUNNING.load(Ordering::Acquire) {
+                let (g, _) = LATEST_FRAME_CV
+                    .wait_timeout(guard, Duration::from_millis(20))
+                    .unwrap();
+                guard = g;
+            }
+            guard.take()
+        };
         let Some(frame) = frame else {
             // No new frame from the phone. `bgr_scratch` always holds the last
             // real frame (both branches below leave it that way), so a short
@@ -276,7 +344,7 @@ fn start_cam(height: u32, width: u32) {
                 last_real_frame_at.is_some_and(|at| at.elapsed() < REAL_FRAME_STALE_AFTER);
             let repeat_after = if showing_real_frame {
                 // Only repeat when the feed is genuinely late, not on normal
-                // 30 fps jitter, so a steady stream never gets duplicate frames.
+                // jitter, so a steady stream never gets duplicate frames.
                 REPEAT_REAL_FRAME_AFTER
             } else {
                 IDLE_CARD_INTERVAL
@@ -292,13 +360,25 @@ fn start_cam(height: u32, width: u32) {
                 unsafe { scSendFrame(cam, output.as_ptr()) };
                 last_frame_at = Instant::now();
             }
-            thread::sleep(Duration::from_millis(5));
             continue;
         };
 
         match frame {
             IncomingFrame::Jpeg(jpeg_bytes) => {
-                if !decode_jpeg_to_bgr(&jpeg_bytes, width, height, &mut bgr_scratch) {
+                let Some((bgr, src_w, src_h)) = decode_jpeg_to_bgr(&jpeg_bytes) else {
+                    continue;
+                };
+                // The phone's JPEG is whatever size it captured; the camera may
+                // have been started at a different (or portrait) resolution.
+                if !crate::fit::transform_bgr(
+                    &bgr,
+                    src_w as usize,
+                    src_h as usize,
+                    &mut bgr_scratch,
+                    width as usize,
+                    height as usize,
+                    rotation,
+                ) {
                     continue;
                 }
                 crate::flip::flip_in_place(&mut bgr_scratch, width as usize, height as usize);
@@ -306,17 +386,23 @@ fn start_cam(height: u32, width: u32) {
                 last_frame_at = Instant::now();
                 last_real_frame_at = Some(last_frame_at);
             }
-            IncomingFrame::RawBgr(bgr_bytes) => {
-                // Already decoded upstream (ffmpeg) — no decode needed.
-                // Guard the size so a mismatched resolution can't read out of bounds.
-                if bgr_bytes.len() != bgr_scratch.len() {
+            IncomingFrame::RawBgr {
+                data,
+                width: src_w,
+                height: src_h,
+            } => {
+                // Already decoded upstream (ffmpeg) — only the fit is left.
+                if !crate::fit::transform_bgr(
+                    &data,
+                    src_w as usize,
+                    src_h as usize,
+                    &mut bgr_scratch,
+                    width as usize,
+                    height as usize,
+                    rotation,
+                ) {
                     continue;
                 }
-                // Move (not copy) the frame into `bgr_scratch` so it doubles as
-                // the "last real frame" for the repeat path above. Before this,
-                // only the JPEG branch filled `bgr_scratch`, so in RTSP mode any
-                // repeat re-sent an all-zero (black) buffer.
-                bgr_scratch = bgr_bytes;
                 crate::flip::flip_in_place(&mut bgr_scratch, width as usize, height as usize);
                 unsafe { scSendFrame(cam, bgr_scratch.as_ptr()) };
                 last_frame_at = Instant::now();

@@ -2,13 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 
-export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef, flipH, flipV }) {
+export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef, flipH, flipV, orientation = "landscape" }) {
   const { t } = useI18n();
   const videoRef = useRef(null);
   const phoneConnectedRef = useRef(phoneConnected);
   const showPreviewRef = useRef(showPreview);
   const onFrameReceivedRef = useRef(onFrameReceived);
+  const orientationRef = useRef(orientation);
   const hasReportedFrameRef = useRef(false);
+  const hasLiveFrameRef = useRef(false);
   const [hasLiveFrame, setHasLiveFrame] = useState(false);
 
   useEffect(() => {
@@ -16,78 +18,134 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
   }, [phoneConnected]);
 
   useEffect(() => {
+    orientationRef.current = orientation;
+  }, [orientation]);
+
+  useEffect(() => {
     showPreviewRef.current = showPreview;
     onFrameReceivedRef.current = onFrameReceived;
     if (!showPreview) {
+      hasLiveFrameRef.current = false;
       setHasLiveFrame(false);
       hasReportedFrameRef.current = false;
     }
   }, [showPreview, onFrameReceived]);
 
   useEffect(() => {
-    if (!feedActive) setHasLiveFrame(false);
+    if (!feedActive) {
+      hasLiveFrameRef.current = false;
+      setHasLiveFrame(false);
+    }
   }, [feedActive]);
 
   useEffect(() => {
     let decoding = false;
     let disposed = false;
+    let pendingFrame = null;
+    let cachedCtx = null;
+    let cachedCanvas = null;
+
+    const ackFrame = (frameId) => {
+      invoke("preview_frame_ack", { frameId }).catch((error) => {
+        console.error("Failed to acknowledge preview frame:", error);
+      });
+    };
+
+    const drainFrames = async (initialFrame) => {
+      decoding = true;
+      let current = initialFrame;
+      try {
+        while (current) {
+          let bitmap;
+          try {
+            if (!disposed && phoneConnectedRef.current && showPreviewRef.current && current.bytes.byteLength > 4) {
+              bitmap = await createImageBitmap(
+                new Blob([current.bytes.subarray(4)], { type: "image/jpeg" }),
+              );
+              if (
+                !disposed &&
+                phoneConnectedRef.current &&
+                showPreviewRef.current &&
+                videoRef.current
+              ) {
+                const canvas = videoRef.current;
+                const portrait = orientationRef.current === "portrait";
+                const targetW = portrait ? bitmap.height : bitmap.width;
+                const targetH = portrait ? bitmap.width : bitmap.height;
+                if (canvas.width !== targetW || canvas.height !== targetH) {
+                  canvas.width = targetW;
+                  canvas.height = targetH;
+                }
+                if (cachedCanvas !== canvas) {
+                  cachedCanvas = canvas;
+                  cachedCtx = canvas.getContext("2d", { alpha: false });
+                }
+                if (cachedCtx) {
+                  if (portrait) {
+                    cachedCtx.setTransform(0, 1, -1, 0, targetW, 0);
+                  } else {
+                    cachedCtx.setTransform(1, 0, 0, 1, 0, 0);
+                  }
+                  cachedCtx.drawImage(bitmap, 0, 0);
+                }
+                if (!hasLiveFrameRef.current) {
+                  hasLiveFrameRef.current = true;
+                  setHasLiveFrame(true);
+                }
+                if (!hasReportedFrameRef.current) {
+                  hasReportedFrameRef.current = true;
+                  onFrameReceivedRef.current?.();
+                }
+              }
+            }
+          } catch (error) {
+            console.error("Failed to render preview frame:", error);
+          } finally {
+            bitmap?.close();
+            ackFrame(current.frameId);
+          }
+          current = pendingFrame;
+          pendingFrame = null;
+        }
+      } finally {
+        decoding = false;
+      }
+    };
 
     // Home creates a new Tauri Channel for every sender session (a Channel can
     // only be used once) and forwards its messages to this handler.
-    frameHandlerRef.current = async (buffer) => {
+    frameHandlerRef.current = (buffer) => {
       const bytes = buffer instanceof ArrayBuffer
         ? new Uint8Array(buffer)
         : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      if (bytes.byteLength <= 4) {
+        return;
+      }
       const frameId = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
         .getUint32(0, true);
-      let bitmap;
-      let ownsDecode = false;
-
-      try {
-        if (disposed || !phoneConnectedRef.current || !showPreviewRef.current || decoding || bytes.byteLength <= 4) {
-          return;
-        }
-        decoding = true;
-        ownsDecode = true;
-        bitmap = await createImageBitmap(
-          new Blob([bytes.subarray(4)], { type: "image/jpeg" }),
-        );
-        if (
-          !disposed &&
-          phoneConnectedRef.current &&
-          showPreviewRef.current &&
-          videoRef.current
-        ) {
-          const canvas = videoRef.current;
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-          }
-          canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
-          setHasLiveFrame(true);
-          if (!hasReportedFrameRef.current) {
-            hasReportedFrameRef.current = true;
-            onFrameReceivedRef.current?.();
-          }
-        }
-      } catch (error) {
-        console.error("Failed to render preview frame:", error);
-      } finally {
-        bitmap?.close();
-        // Only the call that started a decode may clear the flag; a frame that
-        // was skipped because one is in flight must not reset it.
-        if (ownsDecode) decoding = false;
-        try {
-          await invoke("preview_frame_ack", { frameId });
-        } catch (error) {
-          console.error("Failed to acknowledge preview frame:", error);
-        }
+      if (disposed || !phoneConnectedRef.current || !showPreviewRef.current) {
+        ackFrame(frameId);
+        return;
       }
+      if (decoding) {
+        // Keep only the newest waiting frame so we overlap decode & encode
+        // without ever building a latency queue.
+        if (pendingFrame) ackFrame(pendingFrame.frameId);
+        pendingFrame = { frameId, bytes };
+        return;
+      }
+      drainFrames({ frameId, bytes });
     };
 
     return () => {
       disposed = true;
+      if (pendingFrame) {
+        ackFrame(pendingFrame.frameId);
+        pendingFrame = null;
+      }
       frameHandlerRef.current = null;
+      cachedCtx = null;
+      cachedCanvas = null;
       if (videoRef.current) {
         videoRef.current.width = 0;
         videoRef.current.height = 0;

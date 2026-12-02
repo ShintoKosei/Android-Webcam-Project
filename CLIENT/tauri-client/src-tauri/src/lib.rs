@@ -2,6 +2,7 @@
 mod adb;
 mod diagnostics;
 mod discovery;
+mod fit;
 mod flip;
 mod installer;
 mod mjpeg;
@@ -47,6 +48,7 @@ pub fn run() {
             sender::sender_decoder_mode,
             sender::sender_last_end_reason,
             sender::sender_stats,
+            sender::sender_stream_size,
             sender::set_target_fps,
             sender::target_fps,
             sender::refresh_preview_channel,

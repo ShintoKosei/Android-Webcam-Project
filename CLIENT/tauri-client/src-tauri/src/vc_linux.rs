@@ -1,7 +1,7 @@
 // vc_linux.rs — Pure virtual camera sink for Linux (v4l2loopback)
 use std::io::Write;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use v4l::video::Output;
@@ -11,14 +11,30 @@ use zune_jpeg::JpegDecoder;
 static CAM_RUNNING: AtomicBool = AtomicBool::new(false);
 static CAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+#[derive(Clone, Copy, PartialEq)]
+struct CamConfig {
+    width: u32,
+    height: u32,
+    rotation: u32,
+    fps_tenths: u32,
+}
+static ACTIVE_CAM_CONFIG: Mutex<Option<CamConfig>> = Mutex::new(None);
+static CAM_LIFECYCLE: Mutex<()> = Mutex::new(());
 
-/// Frames pushed directly from sender.rs
+/// Frames pushed directly from sender.rs. Both variants carry the size the
+/// phone actually produced, since the virtual camera can be a different
+/// (including portrait) resolution.
 pub enum IncomingFrame {
     Jpeg(Vec<u8>),
-    RawBgr(Vec<u8>),
+    RawBgr {
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
 }
 
 static LATEST_FRAME: Mutex<Option<IncomingFrame>> = Mutex::new(None);
+static LATEST_FRAME_CV: Condvar = Condvar::new();
 
 pub fn is_cam_running() -> bool {
     CAM_RUNNING.load(Ordering::Relaxed)
@@ -41,45 +57,84 @@ pub fn is_cam_active() -> bool {
 /// Overwrites LATEST_FRAME with the latest payload sent by sender.rs
 pub fn push_frame(frame: IncomingFrame) {
     *LATEST_FRAME.lock().unwrap() = Some(frame);
+    LATEST_FRAME_CV.notify_one();
 }
 
-fn decode_to_rgb(jpeg_bytes: &[u8], width: u32, height: u32, out: &mut [u8]) -> bool {
+/// Decodes a JPEG into BGR, returning the buffer and the phone's real size.
+fn decode_to_bgr(jpeg_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut decoder = JpegDecoder::new(jpeg_bytes);
-    let Ok(pixels) = decoder.decode() else {
-        return false;
-    };
-    let Some((dec_w, dec_h)) = decoder.dimensions() else {
-        return false;
-    };
-    if dec_w as u32 != width || dec_h as u32 != height {
-        return false;
+    let pixels = decoder.decode().ok()?;
+    let (dec_w, dec_h) = decoder.dimensions()?;
+    if dec_w == 0 || dec_h == 0 || pixels.len() < dec_w * dec_h * 3 {
+        return None;
     }
-    out.copy_from_slice(&pixels);
-    true
+    let mut bgr = vec![0u8; dec_w * dec_h * 3];
+    for (src, dst) in pixels.chunks_exact(3).zip(bgr.chunks_exact_mut(3)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+    }
+    Some((bgr, dec_w as u32, dec_h as u32))
 }
 
 #[tauri::command]
-pub fn init_cam(on: bool, height: u32, width: u32) {
-    println!("Cam Init {}", on);
+pub fn init_cam(
+    on: bool,
+    height: u32,
+    width: u32,
+    rotation: Option<u32>,
+    fps: Option<f32>,
+) {
+    let _lifecycle = CAM_LIFECYCLE.lock().unwrap();
+    let rotation = rotation.unwrap_or(0) % 360;
+    let frame_rate = fps
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(60.0)
+        .clamp(1.0, 240.0);
+    let desired = CamConfig {
+        width,
+        height,
+        rotation,
+        fps_tenths: (frame_rate * 10.0).round() as u32,
+    };
+    println!(
+        "Cam Init {} (linux, {}x{} @ {:.1} fps, rot {})",
+        on, width, height, frame_rate, rotation
+    );
     if on {
-        if CAM_RUNNING.load(Ordering::Relaxed) {
+        if CAM_RUNNING.load(Ordering::Acquire)
+            && *ACTIVE_CAM_CONFIG.lock().unwrap() == Some(desired)
+        {
             return;
         }
-        CAM_RUNNING.store(true, Ordering::Relaxed);
+        if CAM_RUNNING.load(Ordering::Acquire) {
+            CAM_RUNNING.store(false, Ordering::Release);
+            LATEST_FRAME_CV.notify_all();
+            if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
+                let _ = handle.join();
+            }
+        }
+        *ACTIVE_CAM_CONFIG.lock().unwrap() = Some(desired);
+        CAM_RUNNING.store(true, Ordering::Release);
         let handle = thread::spawn(move || {
-            start_cam(height, width);
+            start_cam(height, width, rotation);
         });
         *CAM_THREAD.lock().unwrap() = Some(handle);
     } else {
-        CAM_RUNNING.store(false, Ordering::Relaxed);
+        CAM_RUNNING.store(false, Ordering::Release);
+        LATEST_FRAME_CV.notify_all();
         if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
             let _ = handle.join();
         }
+        *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
     }
 }
 
-fn start_cam(height: u32, width: u32) {
-    println!("Cam loop started (linux)");
+fn start_cam(height: u32, width: u32, rotation: u32) {
+    println!(
+        "Cam loop started (linux, {}x{}, rotation {rotation})",
+        width, height
+    );
 
     let mut dev = Device::with_path("/dev/video0").expect("Failed to open v4l2loopback device");
 
@@ -95,33 +150,64 @@ fn start_cam(height: u32, width: u32) {
     println!("Linux vcam format in use:\n{}", fmt);
 
     let mut rgb_frame = vec![0u8; (width * height * 3) as usize];
+    let mut bgr_frame = vec![0u8; (width * height * 3) as usize];
 
-    while CAM_RUNNING.load(Ordering::Relaxed) {
-        let frame = LATEST_FRAME.lock().unwrap().take();
+    while CAM_RUNNING.load(Ordering::Acquire) {
+        let frame = {
+            let mut guard = LATEST_FRAME.lock().unwrap();
+            if guard.is_none() && CAM_RUNNING.load(Ordering::Acquire) {
+                let (g, _) = LATEST_FRAME_CV
+                    .wait_timeout(guard, Duration::from_millis(20))
+                    .unwrap();
+                guard = g;
+            }
+            guard.take()
+        };
         let Some(frame) = frame else {
-            thread::sleep(Duration::from_millis(5));
             continue;
         };
 
-        match frame {
-            IncomingFrame::Jpeg(jpeg_bytes) => {
-                if !decode_to_rgb(&jpeg_bytes, width, height, &mut rgb_frame) {
-                    continue;
-                }
-            }
-            IncomingFrame::RawBgr(mut bgr_bytes) => {
-                if bgr_bytes.len() != rgb_frame.len() {
-                    continue;
-                }
-                // Convert BGR (from FFmpeg upstream) to RGB for v4l2loopback RGB3
-                for chunk in bgr_bytes.chunks_exact_mut(3) {
-                    chunk.swap(0, 2);
-                }
-                rgb_frame.copy_from_slice(&bgr_bytes);
-            }
+        let fitted = match frame {
+            IncomingFrame::Jpeg(jpeg_bytes) => decode_to_bgr(&jpeg_bytes).is_some_and(
+                |(bgr, src_w, src_h)| {
+                    crate::fit::transform_bgr(
+                        &bgr,
+                        src_w as usize,
+                        src_h as usize,
+                        &mut bgr_frame,
+                        width as usize,
+                        height as usize,
+                        rotation,
+                    )
+                },
+            ),
+            IncomingFrame::RawBgr {
+                data,
+                width: src_w,
+                height: src_h,
+            } => crate::fit::transform_bgr(
+                &data,
+                src_w as usize,
+                src_h as usize,
+                &mut bgr_frame,
+                width as usize,
+                height as usize,
+                rotation,
+            ),
+        };
+        if !fitted {
+            continue;
         }
 
-        crate::flip::flip_in_place(&mut rgb_frame, width as usize, height as usize);
+        crate::flip::flip_in_place(&mut bgr_frame, width as usize, height as usize);
+
+        // Convert BGR (from FFmpeg / the JPEG decoder) to RGB for v4l2loopback RGB3
+        for (src, dst) in bgr_frame.chunks_exact(3).zip(rgb_frame.chunks_exact_mut(3)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+        }
+
         if let Err(e) = dev.write_all(&rgb_frame) {
             eprintln!("Failed writing frame to v4l2loopback: {:?}", e);
         }

@@ -58,6 +58,10 @@ export default {
     flashOn: "打开闪光灯",
     flashOff: "关闭闪光灯",
     resolution: "分辨率",
+    landscape: "横屏",
+    portrait: "竖屏",
+    orientationHint:
+      "竖屏输出 9:16 分辨率（宽高对调），并把手机画面旋转 90°；切换后虚拟摄像头会按新分辨率重新创建，其他软件可能需要重新选择一次摄像头。",
     frameRate: "帧率",
     frameRateAutoHint: "“自动”跟随手机端。数值越低，手机采集和电脑端负载都越小，也更省流量、少发热。",
     focusMode: "对焦模式",
