@@ -85,6 +85,10 @@ export default {
     flipVertical: "垂直翻转",
     startVirtualCam: "启动虚拟摄像头",
     stopVirtualCam: "停止",
+    vcamRunning: "已在系统中创建 {width}×{height}，等待软件调用",
+    vcamInUse: "已被软件打开 {width}×{height}，正在送帧",
+    vcamStarting: "正在创建虚拟摄像头…",
+    vcamNotReady: "虚拟摄像头还没有创建成功，正在重试",
   },
   stats: {
     title: "状态",

@@ -86,6 +86,10 @@ export default {
     flipVertical: "Flip Vertical",
     startVirtualCam: "Start Virtual Cam",
     stopVirtualCam: "Stop",
+    vcamRunning: "Created {width}×{height} in the system, waiting for an app",
+    vcamInUse: "Opened by an app at {width}×{height}, streaming",
+    vcamStarting: "Creating the virtual camera…",
+    vcamNotReady: "The virtual camera has not been created yet; retrying",
   },
   stats: {
     title: "Status",

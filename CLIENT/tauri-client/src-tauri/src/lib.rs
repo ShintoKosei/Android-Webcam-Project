@@ -38,6 +38,7 @@ pub fn run() {
             adb::adb_get_devices,
             adb::adb_connect_device,
             vc::init_cam,
+            vc::cam_status,
             vc::cam_client_connected,
             vc::set_cam_active,
             sender::set_hw_decode_enabled,

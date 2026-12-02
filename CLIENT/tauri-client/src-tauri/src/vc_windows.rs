@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 use zune_jpeg::JpegDecoder;
 
 static CAM_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The user wants a virtual camera. Separate from `CAM_RUNNING`, which only
+/// becomes true once softcam actually handed us a camera object: conflating the
+/// two is what let the UI report "started" while `scCreateCamera` was failing.
+static CAM_WANTED: AtomicBool = AtomicBool::new(false);
 static CAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 #[derive(Clone, Copy, PartialEq)]
@@ -18,6 +22,9 @@ struct CamConfig {
 }
 static ACTIVE_CAM_CONFIG: Mutex<Option<CamConfig>> = Mutex::new(None);
 static CAM_LIFECYCLE: Mutex<()> = Mutex::new(());
+/// Why the last `scCreateCamera` failed, if it did. Surfaced through
+/// `cam_status` so the failure is visible instead of silent.
+static CAM_CREATE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// How long a real frame keeps being re-sent when the phone feed goes quiet,
 /// before the "no phone feed" card takes over.
@@ -27,6 +34,63 @@ const REAL_FRAME_STALE_AFTER: Duration = Duration::from_secs(2);
 const REPEAT_REAL_FRAME_AFTER: Duration = Duration::from_millis(100);
 /// How often the idle card is re-sent while there is no feed at all.
 const IDLE_CARD_INTERVAL: Duration = Duration::from_millis(33);
+/// How long to keep retrying `scCreateCamera` before reporting failure.
+const CAM_CREATE_TIMEOUT: Duration = Duration::from_secs(6);
+const CAM_CREATE_RETRY: Duration = Duration::from_millis(120);
+/// How long a consumer stays "attached" after softcam last saw it.
+///
+/// softcam derives `connected()` from a receiver heartbeat that the DirectShow
+/// filter bumps every 20 ms, judged dead after 500 ms of silence
+/// (`FrameBuffer::WATCHDOG_TIMEOUT`). A receiver whose graph is paused, or that
+/// is re-enumerating the device, goes silent for longer than that, so the raw
+/// signal flickers on a sub-second rhythm. Believing every flicker means
+/// dropping frames — and telling the client to stop pulling from the phone —
+/// while somebody is in fact watching. Hold the last sighting instead.
+const CONSUMER_HOLD: Duration = Duration::from_secs(3);
+/// How long a brand new instance reports a consumer it cannot possibly see yet.
+///
+/// A receiver that was attached to the previous instance is still holding the
+/// *old* shared memory section: softcam names that section with a fixed string,
+/// so recreating the camera orphans every existing receiver, and it stays
+/// orphaned until the consuming application reopens the device. Nothing in the
+/// new section reveals it, so assume one is there for a moment and keep the
+/// feed alive while it reopens.
+const CONSUMER_REOPEN_GRACE: Duration = Duration::from_secs(6);
+
+/// softcam rejects any dimension that is not a multiple of four, and so does
+/// every DirectShow consumer downstream of it.
+fn align4(value: u32) -> u32 {
+    (value.clamp(4, 16384) / 4) * 4
+}
+
+#[derive(serde::Serialize)]
+pub struct CamStatus {
+    /// A softcam instance exists and the frame loop is running.
+    running: bool,
+    /// A camera application currently has the device open.
+    connected: bool,
+    width: u32,
+    height: u32,
+    rotation: u32,
+    fps: f32,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub fn cam_status() -> CamStatus {
+    let config = *ACTIVE_CAM_CONFIG.lock().unwrap();
+    CamStatus {
+        running: CAM_RUNNING.load(Ordering::Acquire),
+        // The raw observation, not the smoothed one: this field is shown to the
+        // user as "an application has it open", which should not be padded.
+        connected: CAM_CLIENT_RAW.load(Ordering::Relaxed),
+        width: config.map_or(0, |c| c.width),
+        height: config.map_or(0, |c| c.height),
+        rotation: config.map_or(0, |c| c.rotation),
+        fps: config.map_or(0.0, |c| c.fps_tenths as f32 / 10.0),
+        error: CAM_CREATE_ERROR.lock().unwrap().clone(),
+    }
+}
 
 /// What sender.rs hands off, depending on which source it read from.
 /// MJPEG frames arrive already-encoded and still need a JPEG decode here.
@@ -56,7 +120,9 @@ pub fn cam_client_connected() -> bool {
         return false;
     }
     // Softcam reports client presence from the camera handle; the loop owns
-    // that handle, so publish its latest observation atomically.
+    // that handle, so publish its latest observation atomically. This is the
+    // smoothed value — see `CONSUMER_HOLD` — because the caller uses it to
+    // decide whether to keep the phone streaming at all.
     CAM_CLIENT_CONNECTED.load(Ordering::Relaxed)
 }
 
@@ -70,6 +136,8 @@ pub fn is_cam_active() -> bool {
 }
 
 static CAM_CLIENT_CONNECTED: AtomicBool = AtomicBool::new(false);
+/// The last raw `scIsConnected` answer, without the hold window applied.
+static CAM_CLIENT_RAW: AtomicBool = AtomicBool::new(false);
 
 #[link(name = "softcam")]
 unsafe extern "system" {
@@ -251,6 +319,10 @@ pub fn init_cam(
         .filter(|f| f.is_finite() && *f > 0.0)
         .unwrap_or(60.0)
         .clamp(1.0, 240.0);
+    // softcam refuses dimensions that are not a multiple of four, and would
+    // simply hand back a null camera.
+    let width = align4(width);
+    let height = align4(height);
     let desired = CamConfig {
         width,
         height,
@@ -263,32 +335,67 @@ pub fn init_cam(
     );
 
     if on {
-        if CAM_RUNNING.load(Ordering::Acquire)
+        if CAM_WANTED.load(Ordering::Acquire)
             && *ACTIVE_CAM_CONFIG.lock().unwrap() == Some(desired)
         {
             return;
         }
         // Stop any running camera first so rapid shape/FPS changes cannot race.
-        if CAM_RUNNING.load(Ordering::Acquire) {
-            CAM_RUNNING.store(false, Ordering::Release);
-            LATEST_FRAME_CV.notify_all();
-            if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
-                let _ = handle.join();
-            }
+        CAM_WANTED.store(false, Ordering::Release);
+        LATEST_FRAME_CV.notify_all();
+        if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
+            let _ = handle.join();
         }
         *ACTIVE_CAM_CONFIG.lock().unwrap() = Some(desired);
-        CAM_RUNNING.store(true, Ordering::Release);
+        CAM_WANTED.store(true, Ordering::Release);
         let handle = std::thread::spawn(move || {
             start_cam(height, width, rotation, frame_rate);
         });
         *CAM_THREAD.lock().unwrap() = Some(handle);
     } else {
-        CAM_RUNNING.store(false, Ordering::Release);
+        CAM_WANTED.store(false, Ordering::Release);
         LATEST_FRAME_CV.notify_all();
         if let Some(handle) = CAM_THREAD.lock().unwrap().take() {
             let _ = handle.join();
         }
         *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
+        *CAM_CREATE_ERROR.lock().unwrap() = None;
+    }
+}
+
+/// Creates the softcam instance, retrying while another handle to its shared
+/// memory is still open.
+///
+/// softcam keeps a single instance per session behind one fixed named shared
+/// memory section, and `CreateFileMapping` fails while *any* handle to it
+/// remains open. Deleting our instance closes only our handle: a camera
+/// application that has not yet noticed the sender went away still holds one,
+/// and it only lets go after the sender watchdog times out. Because changing
+/// the resolution or the orientation means delete-then-create, the create can
+/// land inside that window and fail. Retrying for a few seconds recovers
+/// instead of leaving the user with no camera and a UI that claims otherwise.
+fn create_camera(width: u32, height: u32, frame_rate: f32) -> Option<*mut c_void> {
+    let deadline = Instant::now() + CAM_CREATE_TIMEOUT;
+    let mut attempts = 0u32;
+    loop {
+        let cam = unsafe { scCreateCamera(width as i32, height as i32, frame_rate) };
+        if !cam.is_null() {
+            *CAM_CREATE_ERROR.lock().unwrap() = None;
+            return Some(cam);
+        }
+        attempts += 1;
+        if !CAM_WANTED.load(Ordering::Acquire) {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            let message = format!(
+                "softcam 拒绝了 {width}×{height}（重试 {attempts} 次）：另一个虚拟摄像头实例仍被占用，请关掉正在使用它的软件后重试"
+            );
+            eprintln!("softcam: {message}");
+            *CAM_CREATE_ERROR.lock().unwrap() = Some(message);
+            return None;
+        }
+        std::thread::sleep(CAM_CREATE_RETRY);
     }
 }
 
@@ -298,13 +405,12 @@ fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
         width, height, frame_rate
     );
 
-    let cam = unsafe { scCreateCamera(width as i32, height as i32, frame_rate) };
-    if cam.is_null() {
-        eprintln!("softcam: failed to create virtual camera");
+    let Some(cam) = create_camera(width, height, frame_rate) else {
         CAM_RUNNING.store(false, Ordering::Release);
         *ACTIVE_CAM_CONFIG.lock().unwrap() = None;
         return;
-    }
+    };
+    CAM_RUNNING.store(true, Ordering::Release);
 
     // Allocated once, reused for every frame regardless of which branch
     // below fills it — this is the "no per-frame alloc" rule from above.
@@ -317,10 +423,22 @@ fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
     let mut last_frame_at = Instant::now();
     let mut last_real_frame_at: Option<Instant> = None;
     let mut connected = false;
-    while CAM_RUNNING.load(Ordering::Relaxed) {
-        let now_connected = unsafe { scIsConnected(cam) };
+    let created_at = Instant::now();
+    let mut last_consumer_at: Option<Instant> = None;
+    while CAM_WANTED.load(Ordering::Acquire) {
+        let raw = unsafe { scIsConnected(cam) };
+        if raw {
+            last_consumer_at = Some(Instant::now());
+        }
+        // Keep feeding for a moment after the last sighting, and for a moment
+        // after (re)creating the instance, because both gaps are expected and
+        // neither means the user stopped watching.
+        let now_connected = raw
+            || last_consumer_at.is_some_and(|at| at.elapsed() < CONSUMER_HOLD)
+            || created_at.elapsed() < CONSUMER_REOPEN_GRACE;
+        CAM_CLIENT_RAW.store(raw, Ordering::Relaxed);
         let just_connected = now_connected && !connected;
-        if now_connected && !connected {
+        if just_connected {
             println!("softcam: client connected");
         }
         if !now_connected && connected {
@@ -344,7 +462,7 @@ fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
         }
         let frame = {
             let mut guard = LATEST_FRAME.lock().unwrap();
-            if guard.is_none() && CAM_RUNNING.load(Ordering::Acquire) {
+            if guard.is_none() && CAM_WANTED.load(Ordering::Acquire) {
                 let (g, _) = LATEST_FRAME_CV
                     .wait_timeout(guard, Duration::from_millis(20))
                     .unwrap();
@@ -429,4 +547,6 @@ fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
 
     unsafe { scDeleteCamera(cam) };
     CAM_CLIENT_CONNECTED.store(false, Ordering::Relaxed);
+    CAM_CLIENT_RAW.store(false, Ordering::Relaxed);
+    CAM_RUNNING.store(false, Ordering::Release);
 }

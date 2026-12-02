@@ -104,6 +104,13 @@ function Home() {
   });
 
   const [virtualCamActive, setVirtualCamActive] = useState(false);
+  // The virtual camera's real state, straight from softcam. The `vc` toggle is
+  // only the user's intent: softcam refuses to create a second instance while a
+  // camera application still holds the previous one, so a resolution or
+  // orientation change can fail and leave no camera behind while the toggle
+  // still says "started".
+  const [camStatus, setCamStatus] = useState(null);
+  const camRunning = camStatus?.running ?? false;
   const [streamData, setStreamData] = useState({ width: 1280, height: 720 });
   // Orientation of the virtual camera's output. The phone always streams in
   // its sensor's landscape orientation; a portrait camera is produced here by
@@ -447,6 +454,53 @@ function Home() {
     });
   }, [preferencesLoaded, camWidth, camHeight, camRotation, camFps]);
 
+  useEffect(() => {
+    let disposed = false;
+    const poll = async () => {
+      const next = await invoke("cam_status").catch(() => null);
+      if (!disposed && next) setCamStatus(next);
+    };
+    poll();
+    const timer = setInterval(poll, 1000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, []);
+
+  // Self-heal: a failed recreate is usually transient (the camera application
+  // has not let go of the old instance yet), so keep asking while the user
+  // wants the virtual camera and no instance exists.
+  useEffect(() => {
+    if (!preferencesLoaded || !vc || camRunning) return;
+    const timer = setTimeout(() => {
+      invoke("init_cam", {
+        on: true,
+        height: camHeight,
+        width: camWidth,
+        rotation: camRotation,
+        fps: camFps,
+      }).catch(() => {});
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [preferencesLoaded, vc, camRunning, camWidth, camHeight, camRotation, camFps]);
+
+  // Record the transitions, so a later report can say whether softcam actually
+  // created the device instead of repeating the toggle's opinion.
+  useEffect(() => {
+    if (!camStatus) return;
+    logDiagnostic("vcam-state", {
+      running: camStatus.running,
+      connected: camStatus.connected,
+      width: camStatus.width,
+      height: camStatus.height,
+      rotation: camStatus.rotation,
+      fps: camStatus.fps,
+      error: camStatus.error,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [camStatus?.running, camStatus?.connected, camStatus?.error]);
+
   // Pull from the phone only while Softcam has a consumer or the user has
   // explicitly enabled the short preview window.
   useEffect(() => {
@@ -658,7 +712,23 @@ function Home() {
     senderRetryAtRef.current = 0;
     setVc(!i);
     await invoke("set_cam_active", { active: !i });
-    updateStatus(i ? "status.vcStopped" : "status.vcStarted", i ? "idle" : "active");
+    if (i) {
+      updateStatus("status.vcStopped", "idle");
+      return;
+    }
+    // Do not claim success on the strength of the toggle alone: ask softcam
+    // whether an instance really exists. `init_cam` retries `scCreateCamera`
+    // for a few seconds, so give it a moment before declaring failure.
+    let status = await invoke("cam_status").catch(() => null);
+    for (let attempt = 0; attempt < 10 && status && !status.running; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      status = await invoke("cam_status").catch(() => null);
+    }
+    if (status && !status.running) {
+      showToast(status.error || t("tools.vcamNotReady"), true);
+      return;
+    }
+    updateStatus("status.vcStarted", "active");
   };
 
   const showToast = (message, isError = false) => {
@@ -1841,6 +1911,20 @@ function Home() {
             >
               {!vc ? t("tools.startVirtualCam") : t("tools.stopVirtualCam")}
             </button>
+            {vc && (
+              <p
+                className={`text-[10px] leading-relaxed px-1 ${
+                  camRunning ? "text-emerald-400/80" : "text-amber-400/90"
+                }`}
+              >
+                {camRunning
+                  ? t(camStatus?.connected ? "tools.vcamInUse" : "tools.vcamRunning", {
+                      width: camStatus?.width ?? 0,
+                      height: camStatus?.height ?? 0,
+                    })
+                  : camStatus?.error || t("tools.vcamStarting")}
+              </p>
+            )}
 
 
           </div>
