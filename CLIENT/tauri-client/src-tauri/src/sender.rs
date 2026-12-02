@@ -24,7 +24,15 @@ static SENDER_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 // Allow 2 frames in flight so Rust encoding and WebView decoding overlap
 // instead of running in strict lockstep (which capped 60 fps feeds to ~30 fps).
 const MAX_PREVIEW_IN_FLIGHT: u32 = 2;
-static PREVIEW_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+// How many packets in a row may fail to decode before the RTSP session is torn
+// down and rebuilt. One corrupt packet is routine; a long run means the stream
+// is broken and a fresh handshake is the only way out.
+const MAX_BAD_PACKETS: u32 = 30;
+// Which preview frame ids have been sent but not acknowledged. Tracking the ids
+// (rather than a bare counter) means a duplicated or replayed acknowledgement
+// cannot drive the count below the real number of frames in flight.
+static PREVIEW_OUTSTANDING: Mutex<[u32; MAX_PREVIEW_IN_FLIGHT as usize]> =
+    Mutex::new([0; MAX_PREVIEW_IN_FLIGHT as usize]);
 static PREVIEW_LAST_SENT_MS: AtomicU64 = AtomicU64::new(0);
 static PREVIEW_MIN_VALID_ID: AtomicU32 = AtomicU32::new(1);
 static NEXT_PREVIEW_FRAME_ID: AtomicU32 = AtomicU32::new(1);
@@ -301,15 +309,24 @@ struct UiFrame {
     height: u32,
 }
 
+/// Number of preview frames handed to the WebView that have not been
+/// acknowledged yet, and the number of free slots.
+fn preview_in_flight(slots: &[u32; MAX_PREVIEW_IN_FLIGHT as usize]) -> u32 {
+    slots.iter().filter(|&&id| id != 0).count() as u32
+}
+
 fn preview_can_accept() -> bool {
     if !PREVIEW_ENABLED.load(Ordering::Acquire) {
         return false;
     }
-    let in_flight = PREVIEW_IN_FLIGHT.load(Ordering::Acquire);
+    let mut slots = PREVIEW_OUTSTANDING.lock().unwrap();
+    let in_flight = preview_in_flight(&slots);
     if in_flight > 0 {
         let last_sent = PREVIEW_LAST_SENT_MS.load(Ordering::Relaxed);
         if now_ms().saturating_sub(last_sent) > 1500 {
-            PREVIEW_IN_FLIGHT.store(0, Ordering::Release);
+            // The WebView stopped acknowledging (window hidden, tab torn down).
+            // Give up on the old ids rather than stalling the preview forever.
+            slots.fill(0);
             return true;
         }
     }
@@ -317,30 +334,43 @@ fn preview_can_accept() -> bool {
 }
 
 fn send_preview_frame(channel: &Channel<InvokeResponseBody>, jpeg: &[u8]) {
+    // Also performs the stall recovery, so a WebView that stopped acknowledging
+    // cannot freeze the preview for the rest of the session.
     if !preview_can_accept() {
         return;
     }
-
-    if PREVIEW_IN_FLIGHT
-        .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-            (n < MAX_PREVIEW_IN_FLIGHT).then_some(n + 1)
-        })
-        .is_err()
-    {
+    let frame_id = NEXT_PREVIEW_FRAME_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    let accepted = {
+        let mut slots = PREVIEW_OUTSTANDING.lock().unwrap();
+        match slots.iter_mut().find(|id| **id == 0) {
+            Some(slot) => {
+                *slot = frame_id;
+                true
+            }
+            None => false,
+        }
+    };
+    if !accepted {
+        // Both slots are taken: the WebView is behind, so drop this frame.
         return;
     }
-    let frame_id = NEXT_PREVIEW_FRAME_ID.fetch_add(1, Ordering::Relaxed).max(1);
     PREVIEW_LAST_SENT_MS.store(now_ms(), Ordering::Release);
 
-    // Prefix the binary JPEG with a sequence id so stale acks from an older
-    // preview session cannot corrupt the in-flight counter.
+    // Prefix the binary JPEG with a sequence id so an acknowledgement from an
+    // older preview session cannot release a frame of the current one.
     let mut payload = Vec::with_capacity(4 + jpeg.len());
     payload.extend_from_slice(&frame_id.to_le_bytes());
     payload.extend_from_slice(jpeg);
     if channel.send(InvokeResponseBody::Raw(payload)).is_err() {
-        let _ = PREVIEW_IN_FLIGHT.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-            Some(n.saturating_sub(1))
-        });
+        // Nothing will ever acknowledge a frame that never left.
+        release_preview_frame(frame_id);
+    }
+}
+
+fn release_preview_frame(frame_id: u32) {
+    let mut slots = PREVIEW_OUTSTANDING.lock().unwrap();
+    if let Some(slot) = slots.iter_mut().find(|id| **id == frame_id) {
+        *slot = 0;
     }
 }
 
@@ -349,9 +379,9 @@ pub fn preview_frame_ack(frame_id: u32) {
     if frame_id < PREVIEW_MIN_VALID_ID.load(Ordering::Acquire) {
         return;
     }
-    let _ = PREVIEW_IN_FLIGHT.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-        Some(n.saturating_sub(1))
-    });
+    // Only release an id that is actually outstanding, so a duplicated or
+    // replayed acknowledgement cannot push the in-flight count below reality.
+    release_preview_frame(frame_id);
 }
 
 #[tauri::command]
@@ -360,7 +390,7 @@ pub fn refresh_preview_channel() {
         NEXT_PREVIEW_FRAME_ID.load(Ordering::Acquire),
         Ordering::Release,
     );
-    PREVIEW_IN_FLIGHT.store(0, Ordering::Release);
+    PREVIEW_OUTSTANDING.lock().unwrap().fill(0);
     PREVIEW_LAST_SENT_MS.store(0, Ordering::Release);
 }
 
@@ -505,14 +535,16 @@ fn run_mjpeg(on_frame: Channel<InvokeResponseBody>, url: String) {
                 }
             }
             frame_index = frame_index.wrapping_add(1);
-            if is_cam_running() && is_cam_active() && cam_client_connected() {
-                push_frame(IncomingFrame::Jpeg(jpeg.clone()));
-            }
 
             // Backpressure is controlled by MAX_PREVIEW_IN_FLIGHT + preview_frame_ack,
             // so no extra 60 fps gate is needed here (a second gate dropped jittery
-            // frames from a 60 fps stream).
+            // frames from a 60 fps stream). The preview is encoded from the same
+            // bytes, so hand it over first and then move the frame into the
+            // virtual camera instead of cloning it.
             send_preview_frame(&on_frame, &jpeg);
+            if is_cam_running() && is_cam_active() && cam_client_connected() {
+                push_frame(IncomingFrame::Jpeg(jpeg));
+            }
         },
     ));
 
@@ -859,8 +891,11 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             active_hwaccel.map(hwaccel_name).unwrap_or("software")
         );
 
-        let mut decoded_any_frame = false;
         let mut packet = ff::Packet::empty();
+        // Consecutive undecodable packets in software mode. A single bad packet
+        // is not worth a reconnect, but an endless run of them means the stream
+        // itself is broken.
+        let mut bad_packets = 0u32;
         while SENDER_RUNNING.load(Ordering::Relaxed) {
             RTSP_IO_DEADLINE_MS.store(now_ms() + 4000, Ordering::Relaxed);
             let read_res = packet.read(&mut ictx);
@@ -877,23 +912,32 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
 
             if let Err(error) = decoder.send_packet(&packet) {
-                if use_hw && !decoded_any_frame {
+                if use_hw {
+                    // A hardware decoder that starts rejecting packets will not
+                    // recover, so retrying it only produces a reconnect storm:
+                    // the reconnect keeps `use_hw` set and fails the same way.
+                    // Drop to software for the rest of the session.
                     println!(
-                        "sender: {} rejected initial video packet ({error}); falling back to software",
+                        "sender: {} rejected a video packet ({error}); falling back to software",
                         active_hwaccel.map(hwaccel_name).unwrap_or("hardware")
                     );
                     HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
                     use_hw = false;
                     DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
-                } else {
-                    println!("sender: RTSP decode error ({error}); reconnecting");
+                    continue 'reconnect;
                 }
-                continue 'reconnect;
+                bad_packets += 1;
+                if bad_packets >= MAX_BAD_PACKETS {
+                    println!("sender: {bad_packets} undecodable packets in a row; reconnecting");
+                    continue 'reconnect;
+                }
+                println!("sender: dropping undecodable packet ({error})");
+                continue;
             }
+            bad_packets = 0;
 
             let mut decoded_frame = ff::util::frame::Video::empty();
             while decoder.receive_frame(&mut decoded_frame).is_ok() {
-                decoded_any_frame = true;
                 // The decoder must still consume every packet, but the colour
                 // conversion, virtual camera push and preview encode below are
                 // skipped for frames above the configured cap.
@@ -1026,19 +1070,35 @@ mod tests {
         RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
     }
 
-    #[test]
-    fn preview_ack_ignores_stale_session_ids() {
-        NEXT_PREVIEW_FRAME_ID.store(10, Ordering::Relaxed);
-        refresh_preview_channel();
-        PREVIEW_IN_FLIGHT.store(2, Ordering::Relaxed);
+    fn in_flight_count() -> u32 {
+        let slots = PREVIEW_OUTSTANDING.lock().unwrap();
+        preview_in_flight(&slots)
+    }
 
-        // Stale frame id from before refresh must not decrement in-flight count.
+    #[test]
+    fn preview_in_flight_tracks_exact_ids() {
+        // One test rather than several: these share process-wide statics, and
+        // the harness runs test functions on parallel threads.
+        NEXT_PREVIEW_FRAME_ID.store(10, Ordering::Relaxed);
+        refresh_preview_channel(); // MIN_VALID_ID becomes 10
+        PREVIEW_OUTSTANDING.lock().unwrap().copy_from_slice(&[10, 11]);
+
+        // A stale id from before the refresh must not free a live slot.
         preview_frame_ack(9);
-        assert_eq!(PREVIEW_IN_FLIGHT.load(Ordering::Relaxed), 2);
+        assert_eq!(in_flight_count(), 2);
 
         preview_frame_ack(10);
-        assert_eq!(PREVIEW_IN_FLIGHT.load(Ordering::Relaxed), 1);
+        assert_eq!(in_flight_count(), 1);
+
+        // Duplicates describe a frame that is no longer in flight.
+        preview_frame_ack(10);
+        preview_frame_ack(10);
+        assert_eq!(in_flight_count(), 1);
+
+        preview_frame_ack(11);
+        assert_eq!(in_flight_count(), 0);
 
         refresh_preview_channel();
+        assert_eq!(in_flight_count(), 0);
     }
 }

@@ -2,13 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 
-export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef, flipH, flipV, orientation = "landscape" }) {
+export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef, flipH, flipV, rotation = 0 }) {
   const { t } = useI18n();
   const videoRef = useRef(null);
   const phoneConnectedRef = useRef(phoneConnected);
   const showPreviewRef = useRef(showPreview);
   const onFrameReceivedRef = useRef(onFrameReceived);
-  const orientationRef = useRef(orientation);
+  const rotationRef = useRef(rotation);
   const hasReportedFrameRef = useRef(false);
   const hasLiveFrameRef = useRef(false);
   const [hasLiveFrame, setHasLiveFrame] = useState(false);
@@ -18,8 +18,8 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
   }, [phoneConnected]);
 
   useEffect(() => {
-    orientationRef.current = orientation;
-  }, [orientation]);
+    rotationRef.current = rotation;
+  }, [rotation]);
 
   useEffect(() => {
     showPreviewRef.current = showPreview;
@@ -69,9 +69,12 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
                 videoRef.current
               ) {
                 const canvas = videoRef.current;
-                const portrait = orientationRef.current === "portrait";
-                const targetW = portrait ? bitmap.height : bitmap.width;
-                const targetH = portrait ? bitmap.width : bitmap.height;
+                // Matches the rotation the Rust side applies to the virtual
+                // camera, so the preview and what other apps see agree.
+                const rotation = rotationRef.current;
+                const quarterTurn = rotation === 90 || rotation === 270;
+                const targetW = quarterTurn ? bitmap.height : bitmap.width;
+                const targetH = quarterTurn ? bitmap.width : bitmap.height;
                 if (canvas.width !== targetW || canvas.height !== targetH) {
                   canvas.width = targetW;
                   canvas.height = targetH;
@@ -81,8 +84,12 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
                   cachedCtx = canvas.getContext("2d", { alpha: false });
                 }
                 if (cachedCtx) {
-                  if (portrait) {
+                  if (rotation === 90) {
+                    // (x, y) -> (targetW - y, x): clockwise.
                     cachedCtx.setTransform(0, 1, -1, 0, targetW, 0);
+                  } else if (rotation === 270) {
+                    // (x, y) -> (y, targetH - x): counter-clockwise.
+                    cachedCtx.setTransform(0, -1, 1, 0, 0, targetH);
                   } else {
                     cachedCtx.setTransform(1, 0, 0, 1, 0, 0);
                   }

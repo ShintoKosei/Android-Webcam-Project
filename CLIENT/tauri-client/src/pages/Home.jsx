@@ -202,7 +202,11 @@ function Home() {
         const savedShowStats = await store.get("showStats");
         if (typeof savedShowStats === "boolean") setShowStats(savedShowStats);
         const savedOrientation = await store.get("orientation");
-        if (savedOrientation === "portrait" || savedOrientation === "landscape") {
+        if (
+          savedOrientation === "portrait" ||
+          savedOrientation === "portrait-reverse" ||
+          savedOrientation === "landscape"
+        ) {
           setOrientation(savedOrientation);
         }
         const savedCameraResolution = await store.get("cameraResolution");
@@ -418,9 +422,15 @@ function Home() {
   // the phone's own (landscape) capture size; portrait swaps it and asks the
   // backend to rotate every frame. `camFps` uses the selected cap or 60 fps
   // in Auto mode so DirectShow never caps a 60 fps phone feed down to 30 fps.
-  const camWidth = orientation === "portrait" ? streamData.height : streamData.width;
-  const camHeight = orientation === "portrait" ? streamData.width : streamData.height;
-  const camRotation = orientation === "portrait" ? 90 : 0;
+  //
+  // `orientation` is one of "landscape", "portrait" (rotate the phone's frame
+  // 90° clockwise) or "portrait-reverse" (270°). A phone mounted in portrait
+  // can be turned either way round, and only one of the two is upright.
+  const isPortrait = orientation !== "landscape";
+  const camWidth = isPortrait ? streamData.height : streamData.width;
+  const camHeight = isPortrait ? streamData.width : streamData.height;
+  const camRotation =
+    orientation === "portrait" ? 90 : orientation === "portrait-reverse" ? 270 : 0;
   const camFps = frameRate > 0 ? frameRate : 60;
 
   useEffect(() => {
@@ -1532,22 +1542,53 @@ function Home() {
                   {[
                     { key: "landscape", label: t("controls.landscape") },
                     { key: "portrait", label: t("controls.portrait") },
-                  ].map((option) => (
-                    <button
-                      key={option.key}
-                      type="button"
-                      onClick={() => setOrientation(option.key)}
-                      aria-pressed={orientation === option.key}
-                      className={`py-1.5 rounded-lg text-xs border transition-all ${
-                        orientation === option.key
-                          ? "border-brand-500/60 bg-brand-500/15 text-slate-100"
-                          : "border-slate-700 text-slate-400 hover:border-brand-500/40 hover:text-slate-200"
-                      }`}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
+                  ].map((option) => {
+                    const selected = option.key === "landscape" ? !isPortrait : isPortrait;
+                    return (
+                      <button
+                        key={option.key}
+                        type="button"
+                        onClick={() =>
+                          setOrientation(
+                            option.key === "landscape"
+                              ? "landscape"
+                              : // Keep the chosen direction when portrait is
+                                // already active; the button below flips it.
+                                isPortrait
+                                ? orientation
+                                : "portrait",
+                          )
+                        }
+                        aria-pressed={selected}
+                        className={`py-1.5 rounded-lg text-xs border transition-all ${
+                          selected
+                            ? "border-brand-500/60 bg-brand-500/15 text-slate-100"
+                            : "border-slate-700 text-slate-400 hover:border-brand-500/40 hover:text-slate-200"
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
                 </div>
+                {isPortrait && (
+                  // Only one of the two portrait mountings is upright, so the
+                  // rotation direction has to be selectable.
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOrientation(
+                        orientation === "portrait" ? "portrait-reverse" : "portrait",
+                      )
+                    }
+                    className="w-full py-1 rounded-lg text-[10px] border border-slate-700 text-slate-400 hover:border-brand-500/40 hover:text-slate-200 transition-all"
+                  >
+                    {t("controls.rotateDirection")} ·{" "}
+                    <span className="font-mono text-brand-400">
+                      {camRotation === 90 ? "↻ 90°" : "↺ 90°"}
+                    </span>
+                  </button>
+                )}
                 <select
                   value={deviceSettings?.resolution_str || ""}
                   onChange={(e) => {
@@ -1567,7 +1608,7 @@ function Home() {
                     const [w, h] = res.split("x");
                     return (
                       <option key={res} value={res}>
-                        {orientation === "portrait" ? `${h}×${w}` : `${w}×${h}`}
+                        {isPortrait ? `${h}×${w}` : `${w}×${h}`}
                       </option>
                     );
                   })}
@@ -1959,7 +2000,7 @@ function Home() {
                 frameHandlerRef={previewHandlerRef}
                 flipH={flipH}
                 flipV={flipV}
-                orientation={orientation}
+                rotation={camRotation}
               />
             </div>
             {isConnected && (

@@ -60,8 +60,9 @@ export default {
     resolution: "Resolution",
     landscape: "Landscape",
     portrait: "Portrait",
+    rotateDirection: "Rotation",
     orientationHint:
-      "Portrait outputs a 9:16 resolution (width and height swapped) and rotates the phone's frame 90°. The virtual camera is recreated at the new size, so other apps may need to pick it again.",
+      "Portrait outputs a 9:16 resolution (width and height swapped) and rotates the phone's frame 90°. The virtual camera is recreated at the new size, so other apps may need to pick it again. Use Rotation to flip the picture upright if the phone is mounted the other way.",
     frameRate: "Frame rate",
     frameRateAutoHint:
       "Auto follows the phone. Lower values also cap the phone's capture rate, cutting heat and bandwidth.",

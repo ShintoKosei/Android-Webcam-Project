@@ -61,20 +61,28 @@ pub fn push_frame(frame: IncomingFrame) {
 }
 
 /// Decodes a JPEG into BGR, returning the buffer and the phone's real size.
-fn decode_to_bgr(jpeg_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+/// Decodes a JPEG into `out` as BGR, growing it when the phone's size changes,
+/// and returns the decoded size. The buffer is caller-owned so MJPEG mode does
+/// not allocate a full frame per picture.
+fn decode_to_bgr(jpeg_bytes: &[u8], out: &mut Vec<u8>) -> Option<(u32, u32)> {
     let mut decoder = JpegDecoder::new(jpeg_bytes);
-    let pixels = decoder.decode().ok()?;
+    decoder.decode_headers().ok()?;
     let (dec_w, dec_h) = decoder.dimensions()?;
-    if dec_w == 0 || dec_h == 0 || pixels.len() < dec_w * dec_h * 3 {
+    if dec_w == 0 || dec_h == 0 {
         return None;
     }
-    let mut bgr = vec![0u8; dec_w * dec_h * 3];
-    for (src, dst) in pixels.chunks_exact(3).zip(bgr.chunks_exact_mut(3)) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
+    let needed = decoder.output_buffer_size()?;
+    if needed != dec_w * dec_h * 3 {
+        return None;
     }
-    Some((bgr, dec_w as u32, dec_h as u32))
+    if out.len() != needed {
+        out.resize(needed, 0);
+    }
+    decoder.decode_into(out).ok()?;
+    for chunk in out.chunks_exact_mut(3) {
+        chunk.swap(0, 2);
+    }
+    Some((dec_w as u32, dec_h as u32))
 }
 
 #[tauri::command]
@@ -151,6 +159,8 @@ fn start_cam(height: u32, width: u32, rotation: u32) {
 
     let mut rgb_frame = vec![0u8; (width * height * 3) as usize];
     let mut bgr_frame = vec![0u8; (width * height * 3) as usize];
+    // Reused JPEG decode target, so MJPEG mode does not allocate per frame.
+    let mut decode_buf: Vec<u8> = Vec::new();
 
     while CAM_RUNNING.load(Ordering::Acquire) {
         let frame = {
@@ -168,10 +178,11 @@ fn start_cam(height: u32, width: u32, rotation: u32) {
         };
 
         let fitted = match frame {
-            IncomingFrame::Jpeg(jpeg_bytes) => decode_to_bgr(&jpeg_bytes).is_some_and(
-                |(bgr, src_w, src_h)| {
+            IncomingFrame::Jpeg(jpeg_bytes) => {
+                let decoded = decode_to_bgr(&jpeg_bytes, &mut decode_buf);
+                decoded.is_some_and(|(src_w, src_h)| {
                     crate::fit::transform_bgr(
-                        &bgr,
+                        &decode_buf,
                         src_w as usize,
                         src_h as usize,
                         &mut bgr_frame,
@@ -179,8 +190,8 @@ fn start_cam(height: u32, width: u32, rotation: u32) {
                         height as usize,
                         rotation,
                     )
-                },
-            ),
+                })
+            }
             IncomingFrame::RawBgr {
                 data,
                 width: src_w,

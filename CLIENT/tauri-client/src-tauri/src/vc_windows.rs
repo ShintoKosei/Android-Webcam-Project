@@ -87,25 +87,39 @@ pub fn push_frame(frame: IncomingFrame) {
     LATEST_FRAME_CV.notify_one();
 }
 
-/// Decodes a JPEG into a fresh BGR buffer, returning it together with its real
-/// size. The size is the phone's, which is not necessarily the camera's: the
-/// caller fits it into the camera buffer afterwards.
-fn decode_jpeg_to_bgr(jpeg_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+/// Decodes a JPEG into `out` as BGR, growing `out` when the phone's size
+/// changes, and returns the decoded size. The size is the phone's, which is not
+/// necessarily the camera's: the caller fits it into the camera buffer
+/// afterwards.
+///
+/// The buffer is owned by the caller because allocating a 1080p BGR frame per
+/// picture (6 MB, plus zune's own output) costs ~700 MB/s of allocation at
+/// 60 fps. `decode_into` writes straight into the reused buffer.
+fn decode_jpeg_to_bgr(jpeg_bytes: &[u8], out: &mut Vec<u8>) -> Option<(u32, u32)> {
     let mut decoder = JpegDecoder::new(jpeg_bytes);
-    let pixels = decoder.decode().ok()?;
+    decoder.decode_headers().ok()?;
     let (dec_w, dec_h) = decoder.dimensions()?;
-    if dec_w == 0 || dec_h == 0 || pixels.len() < dec_w * dec_h * 3 {
+    if dec_w == 0 || dec_h == 0 {
         return None;
     }
+    // Grayscale or CMYK JPEGs would not be three bytes per pixel; the BGR swap
+    // below would silently smear the channels, so refuse them.
+    let needed = decoder.output_buffer_size()?;
+    if needed != dec_w * dec_h * 3 {
+        return None;
+    }
+    if out.len() != needed {
+        out.resize(needed, 0);
+    }
+    decoder.decode_into(out).ok()?;
 
-    let mut bgr = vec![0u8; dec_w * dec_h * 3];
-    for (src, dst) in pixels.chunks_exact(3).zip(bgr.chunks_exact_mut(3)) {
-        dst[0] = src[2]; // b
-        dst[1] = src[1]; // g
-        dst[2] = src[0]; // r
+    // zune writes RGB; softcam wants BGR. Swapping in place avoids a second
+    // full-frame pass over a separate buffer.
+    for chunk in out.chunks_exact_mut(3) {
+        chunk.swap(0, 2);
     }
 
-    Some((bgr, dec_w as u32, dec_h as u32))
+    Some((dec_w as u32, dec_h as u32))
 }
 
 // Small embedded 5x7 font keeps the idle card self-contained and available
@@ -295,6 +309,8 @@ fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
     // Allocated once, reused for every frame regardless of which branch
     // below fills it — this is the "no per-frame alloc" rule from above.
     let mut bgr_scratch = vec![0u8; (width * height * 3) as usize];
+    // Reused JPEG decode target, so MJPEG mode does not allocate per frame.
+    let mut decode_buf: Vec<u8> = Vec::new();
 
     let inactive_frame = idle_frame(width, height, false);
     let active_frame = idle_frame(width, height, true);
@@ -365,13 +381,13 @@ fn start_cam(height: u32, width: u32, rotation: u32, frame_rate: f32) {
 
         match frame {
             IncomingFrame::Jpeg(jpeg_bytes) => {
-                let Some((bgr, src_w, src_h)) = decode_jpeg_to_bgr(&jpeg_bytes) else {
+                let Some((src_w, src_h)) = decode_jpeg_to_bgr(&jpeg_bytes, &mut decode_buf) else {
                     continue;
                 };
                 // The phone's JPEG is whatever size it captured; the camera may
                 // have been started at a different (or portrait) resolution.
                 if !crate::fit::transform_bgr(
-                    &bgr,
+                    &decode_buf,
                     src_w as usize,
                     src_h as usize,
                     &mut bgr_scratch,
