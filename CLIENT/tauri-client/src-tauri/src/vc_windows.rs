@@ -374,6 +374,75 @@ pub fn init_cam(
 /// the resolution or the orientation means delete-then-create, the create can
 /// land inside that window and fail. Retrying for a few seconds recovers
 /// instead of leaving the user with no camera and a UI that claims otherwise.
+/// Which other programs currently have our `softcam.dll` mapped.
+///
+/// A DirectShow filter is loaded into the address space of every application
+/// that opens the device, so this answers two questions at once: who is
+/// watching our camera, and — when an install fails with "Error opening file
+/// for writing" — who is holding the DLL. NVIDIA Broadcast is the usual
+/// culprit: it enumerates capture devices at startup and keeps ours open.
+///
+/// `Get-Process` answers it without a Toolhelp dependency, but modules are
+/// matched by name alone, so a different vendor's `softcam.dll` would be
+/// blamed for our problem. Filtering on the install directory keeps the
+/// accusation honest.
+fn softcam_holders() -> Vec<String> {
+    let Ok(own_dir) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let Some(own_dir) = own_dir.parent() else {
+        return Vec::new();
+    };
+    let own_exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_stem().map(|n| n.to_string_lossy().to_lowercase()));
+
+    // Ask PowerShell for the ones that really mapped *our* DLL. The quoting is
+    // awkward but this is a failure path that runs at most once per attempt.
+    // The pattern is deliberately loose: softcam is registered with a `\\?\`
+    // verbatim prefix, so an exact prefix match would miss the real path.
+    let tag = own_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "AWC".to_string());
+    let script = format!(
+        "Get-Process -ErrorAction SilentlyContinue | ForEach-Object {{ \
+           try {{ if ($_.Modules | Where-Object {{ $_.ModuleName -eq 'softcam.dll' -and \
+           $_.FileName -like '*{tag}*' }}) {{ $_.ProcessName }} }} catch {{}} }} | \
+         Sort-Object -Unique"
+    );
+    let output = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            // A GUI process would otherwise flash a console window every time
+            // the create fails.
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    };
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        // Our own process has the DLL mapped by definition; naming it would be
+        // absurd advice ("close AWC to let AWC create a camera").
+        .filter(|name| own_exe.as_deref() != Some(&name.to_lowercase()))
+        .map(|name| format!("{name}.exe"))
+        .collect()
+}
+
 fn create_camera(width: u32, height: u32, frame_rate: f32) -> Option<*mut c_void> {
     let deadline = Instant::now() + CAM_CREATE_TIMEOUT;
     let mut attempts = 0u32;
@@ -388,9 +457,21 @@ fn create_camera(width: u32, height: u32, frame_rate: f32) -> Option<*mut c_void
             return None;
         }
         if Instant::now() >= deadline {
-            let message = format!(
-                "softcam 拒绝了 {width}×{height}（重试 {attempts} 次）：另一个虚拟摄像头实例仍被占用，请关掉正在使用它的软件后重试"
-            );
+            // Naming the offender matters: "close the software that is using
+            // it" is unactionable when the software is a tray app the user
+            // forgot was running, and softcam's single-instance rule means one
+            // such app blocks us forever, not for a moment.
+            let holders = softcam_holders();
+            let message = if holders.is_empty() {
+                format!(
+                    "softcam 拒绝了 {width}×{height}（重试 {attempts} 次）：另一个虚拟摄像头实例仍被占用，请关掉正在使用它的软件后重试"
+                )
+            } else {
+                format!(
+                    "softcam 拒绝了 {width}×{height}（重试 {attempts} 次）：{} 正占用虚拟摄像头，关掉它后重试",
+                    holders.join("、")
+                )
+            };
             eprintln!("softcam: {message}");
             *CAM_CREATE_ERROR.lock().unwrap() = Some(message);
             return None;
