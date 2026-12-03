@@ -172,6 +172,10 @@ function Home() {
   const firstModeEffect = useRef(true);
   const streamConfigRef = useRef(null);
   const feedActiveRef = useRef(false);
+  // Set while a resolution change is in flight: the phone refuses to resize
+  // until its RTSP camera is gone, and it only lets go once nobody holds an
+  // activity lease, so the demand loop has to be held off in between.
+  const resizePausedRef = useRef(false);
   const feedTransitionRef = useRef(false);
   const feedSyncInFlightRef = useRef(false);
   const senderRetryAtRef = useRef(0);
@@ -597,7 +601,8 @@ function Home() {
             stableForMs: cameraStateStableFor,
           });
         }
-        const wanted = !!config && isConnected && (previewActive || cameraInUse);
+        const wanted =
+          !resizePausedRef.current && !!config && isConnected && (previewActive || cameraInUse);
         if (lastFeedDemandRef.current !== wanted) {
           lastFeedDemandRef.current = wanted;
           logDiagnostic("phone-feed-demand", {
@@ -1177,6 +1182,15 @@ function Home() {
             setDeviceSettings(updated);
           }
         } catch (_) { }
+      } else {
+        // The phone answers a refused command with {"error": "..."} and that
+        // sentence is the only thing that explains why, so show it instead of
+        // a generic failure.
+        let detail = null;
+        try {
+          detail = (await response.json())?.error ?? null;
+        } catch (_) { }
+        showToast(detail || t("toast.commandFailed"), true);
       }
       // Removed initializeDeviceSync() call here to prevent duplicate interval execution
     } catch (err) {
@@ -1676,16 +1690,32 @@ function Home() {
                 )}
                 <select
                   value={deviceSettings?.resolution_str || ""}
-                  onChange={(e) => {
+                  onChange={async (e) => {
+                    const next = e.target.value;
                     senderRetryCountRef.current = 0;
                     senderRetryBlockedRef.current = false;
                     senderRetryAtRef.current = 0;
-                    sendControl(
-                      `resolution_str=${encodeURIComponent(e.target.value)}`,
-                      t("toast.resolution", { value: e.target.value }),
+                    // The phone rejects a resize while its RTSP camera is live,
+                    // and that camera only stops once no activity lease is
+                    // held. Pause the feed, let the lease go, give the phone a
+                    // moment to release the camera, then ask for the new size.
+                    // Clearing the flag afterwards lets the demand loop bring
+                    // the stream back at the new resolution.
+                    const wasStreaming = feedActiveRef.current;
+                    if (wasStreaming) {
+                      resizePausedRef.current = true;
+                      await new Promise((resolve) => setTimeout(resolve, 900));
+                    }
+                    await sendControl(
+                      `resolution_str=${encodeURIComponent(next)}`,
+                      t("toast.resolution", { value: next }),
                       "resolution",
-                      `${e.target.value}`,
+                      next,
                     );
+                    if (wasStreaming) {
+                      await new Promise((resolve) => setTimeout(resolve, 300));
+                      resizePausedRef.current = false;
+                    }
                   }}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-300 outline-none focus:ring-1 focus:ring-brand-500"
                 >

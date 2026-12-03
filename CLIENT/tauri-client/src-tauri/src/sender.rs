@@ -95,7 +95,10 @@ pub fn target_fps() -> u32 {
 /// (15 fps) because 33 ms never reaches 40 ms. Instead the deadline advances
 /// by exactly one interval, so short and long gaps average out to the cap.
 struct FpsGate {
-    next: Option<Instant>,
+    /// Frames the cap has allowed but that have not been used yet, in units of
+    /// one frame. Refilled from elapsed time, spent one per frame.
+    credit: f32,
+    last: Instant,
     fps: u32,
     /// Rate to use while the user has not picked a cap (0 = unlimited).
     fallback_fps: u32,
@@ -103,39 +106,39 @@ struct FpsGate {
 
 impl FpsGate {
     fn new(fallback_fps: u32) -> Self {
-        Self { next: None, fps: 0, fallback_fps }
+        Self { credit: 1.0, last: Instant::now(), fps: 0, fallback_fps }
     }
 
     fn allow(&mut self) -> bool {
         let configured = TARGET_FPS.load(Ordering::Relaxed);
         let fps = if configured > 0 { configured } else { self.fallback_fps };
-        // Changing the cap invalidates a deadline computed for the old one.
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f32();
+        self.last = now;
+        // Changing the cap invalidates the credit built up under the old one.
         if fps != self.fps {
             self.fps = fps;
-            self.next = None;
+            self.credit = 1.0;
         }
         if fps == 0 {
             return true;
         }
 
-        let interval = Duration::from_micros(1_000_000 / u64::from(fps));
-        let now = Instant::now();
-        match self.next {
-            Some(next) if now < next => false,
-            Some(next) => {
-                // Keep the phase after a short gap, but do not burst-catch-up
-                // after a long stall.
-                self.next = Some(if now.duration_since(next) > interval {
-                    now + interval
-                } else {
-                    next + interval
-                });
-                true
-            }
-            None => {
-                self.next = Some(now + interval);
-                true
-            }
+        // Refill by elapsed time rather than tracking a "next allowed instant".
+        // Frames do not arrive evenly - RTSP over TCP delivers them in clumps,
+        // and a hardware decoder emits them in clumps - and a deadline makes
+        // each clump pass exactly one frame, which quietly turns a 60 fps cap
+        // into ~47. Credit lets a clump through as long as the average holds.
+        //
+        // The ceiling on stored credit matters after a stall: without it, a
+        // paused window or a reconnect would release a flood of frames.
+        let ceiling = fps as f32 * 0.25;
+        self.credit = (self.credit + elapsed * fps as f32).min(ceiling);
+        if self.credit >= 1.0 {
+            self.credit -= 1.0;
+            true
+        } else {
+            false
         }
     }
 }
@@ -1499,5 +1502,40 @@ mod tests {
         // A buffer that cannot cover the frame is rejected rather than read
         // out of bounds.
         assert!(encoder.encode(&padded[..stride as usize], stride).is_none());
+    }
+
+    #[test]
+    fn fps_gate_credits_bursts_and_still_caps() {
+        TARGET_FPS.store(60, Ordering::Relaxed);
+
+        // A clump of three every 50 ms is exactly 60 fps. The old deadline
+        // gate passed one frame per clump - 20 fps - because all three arrived
+        // at the same instant, which is how a 60 fps cap turned into 47.
+        let mut gate = FpsGate::new(0);
+        let mut passed = 0;
+        for _ in 0..10 {
+            for _ in 0..3 {
+                if gate.allow() {
+                    passed += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            passed >= 28,
+            "bursty 60 fps stream passed only {passed} of 30 frames"
+        );
+
+        // Credit is bounded, so a burst far above the cap cannot all pass.
+        let mut gate = FpsGate::new(0);
+        let mut burst = 0;
+        for _ in 0..200 {
+            if gate.allow() {
+                burst += 1;
+            }
+        }
+        assert!(burst <= 20, "a single burst released {burst} frames");
+
+        TARGET_FPS.store(0, Ordering::Relaxed);
     }
 }
