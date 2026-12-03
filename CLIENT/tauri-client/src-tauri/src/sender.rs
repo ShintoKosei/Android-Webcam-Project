@@ -4,6 +4,9 @@ use crate::mjpeg::{self, MjpegEnd};
 use crate::vc::{cam_client_connected, is_cam_active, is_cam_running, push_frame, IncomingFrame};
 use ffmpeg_next as ff;
 use ffmpeg_sys_next as ffi;
+// `Packet::as_mut_ptr` lives in the `Mut` trait; without it there is no way to
+// hand the packet to `av_packet_unref`, which ffmpeg 8 no longer does for us.
+use ff::packet::Mut as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use serde::{Deserialize, Serialize};
@@ -839,6 +842,19 @@ fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
     (w, h)
 }
 
+/// Releases the packet's buffer.
+///
+/// FFmpeg 8.1's `av_read_frame` no longer unrefs the packet it is handed —
+/// `read_frame_internal` goes straight to `ff_read_packet`, where older
+/// releases began with `av_packet_unref(pkt)`. Reusing one `Packet` for the
+/// whole session therefore retains every payload the demuxer ever returned:
+/// at 720p60 that is the entire bitrate, ~1.8 MB/s, which grew the desktop
+/// client to several gigabytes over an afternoon of streaming. The caller owns
+/// the packet, so the caller has to release it.
+fn unref_packet(packet: &mut ff::Packet) {
+    unsafe { ffi::av_packet_unref(packet.as_mut_ptr()) };
+}
+
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
     let _guard = SenderRunGuard;
     if let Err(err) = ff::init() {
@@ -907,11 +923,16 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 break 'reconnect;
             }
             if packet.stream() != video_stream_index {
+                unref_packet(&mut packet);
                 continue;
             }
             CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
 
-            if let Err(error) = decoder.send_packet(&packet) {
+            let send_result = decoder.send_packet(&packet);
+            // The decoder keeps its own reference, so ours can go right away.
+            // This is the line that keeps the heap flat.
+            unref_packet(&mut packet);
+            if let Err(error) = send_result {
                 if use_hw {
                     // A hardware decoder that starts rejecting packets will not
                     // recover, so retrying it only produces a reconnect storm:

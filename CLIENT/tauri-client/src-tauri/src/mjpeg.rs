@@ -24,6 +24,15 @@ pub const STALL_LIMIT: Duration = Duration::from_secs(5);
 /// few seconds, so waiting for the response headers gets a longer budget.
 pub const HEADERS_LIMIT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Upper bound on the reassembly buffer.
+///
+/// A healthy part is a few hundred KB at most, and `take_next_jpeg` drains it
+/// as soon as one is complete. If the phone ever sends something that never
+/// yields a part — a stray byte stream, or a boundary this parser does not
+/// recognise — the buffer would otherwise grow for as long as the socket keeps
+/// delivering, which looks exactly like a leak. Fail the session instead; the
+/// reconnect path handles it.
+const MAX_BUFFER: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub enum MjpegEnd {
@@ -95,6 +104,12 @@ pub async fn run_session(
             Ok(Ok(Some(bytes))) => {
                 buffer.extend_from_slice(&bytes);
                 last_data = Instant::now();
+                if buffer.len() > MAX_BUFFER {
+                    return MjpegEnd::Failed(format!(
+                        "MJPEG part never completed: {} MB buffered without a frame boundary",
+                        MAX_BUFFER / (1024 * 1024)
+                    ));
+                }
             }
             Ok(Ok(None)) => return MjpegEnd::Ended,
             Ok(Err(error)) => return MjpegEnd::Failed(format!("MJPEG read failed: {error}")),
