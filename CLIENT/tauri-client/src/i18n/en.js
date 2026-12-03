@@ -105,6 +105,8 @@ export default {
     send: "Send",
     receive: "Receive",
     temp: "Temp",
+    decode: "Decode",
+    process: "Convert",
     charging: "Charging",
     notCharging: "Not charging",
   },

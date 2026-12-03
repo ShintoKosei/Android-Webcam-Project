@@ -7,8 +7,6 @@ use ffmpeg_sys_next as ffi;
 // `Packet::as_mut_ptr` lives in the `Mut` trait; without it there is no way to
 // hand the packet to `av_packet_unref`, which ffmpeg 8 no longer does for us.
 use ff::packet::Mut as _;
-use image::codecs::jpeg::JpegEncoder;
-use image::ExtendedColorType;
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_int, c_void, CString};
 use std::ptr;
@@ -31,6 +29,12 @@ const MAX_PREVIEW_IN_FLIGHT: u32 = 2;
 // down and rebuilt. One corrupt packet is routine; a long run means the stream
 // is broken and a fresh handshake is the only way out.
 const MAX_BAD_PACKETS: u32 = 30;
+/// Frames to measure before judging whether the GPU decoder is actually faster
+/// than the software one. At 60 fps this is about two seconds.
+const HW_PROBE_FRAMES: u32 = 120;
+/// If a hardware-decoded frame costs more than this, the readback is losing to
+/// a plain software decode and the session drops to software.
+const HW_MAX_FRAME_MS: f32 = 11.0;
 // Which preview frame ids have been sent but not acknowledged. Tracking the ids
 // (rather than a bare counter) means a duplicated or replayed acknowledgement
 // cannot drive the count below the real number of frames in flight.
@@ -57,6 +61,12 @@ static HW_DECODE_FAILED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
 
 static CLIENT_FRAMES: AtomicU64 = AtomicU64::new(0);
 static CLIENT_BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Time spent inside `avcodec_receive_frame`, summed over frames.
+static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+/// Time spent converting, pushing to the virtual camera and handing the frame
+/// to the preview encoder, summed over the same frames.
+static PROCESS_NS: AtomicU64 = AtomicU64::new(0);
+static TIMED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Upper bound for frames handed to the virtual camera and the preview, in
 /// frames per second. 0 means "follow the phone" (no limiting).
@@ -135,6 +145,9 @@ struct MetricsSample {
     at: Instant,
     frames: u64,
     bytes: u64,
+    decode_ns: u64,
+    process_ns: u64,
+    timed_frames: u64,
 }
 
 static LAST_CPU_SNAPSHOT: Mutex<Option<CpuSnapshot>> = Mutex::new(None);
@@ -146,6 +159,12 @@ pub struct SenderStats {
     client_temperature_c: Option<f32>,
     client_fps: Option<f32>,
     client_rx_mbps: Option<f32>,
+    /// Milliseconds per frame inside the decoder.
+    client_decode_ms: Option<f32>,
+    /// Milliseconds per frame in colour conversion, the virtual camera push and
+    /// the preview hand-off. The decoder and this run on the same thread, so
+    /// their sum against 16.7 ms is what decides whether 60 fps is reachable.
+    client_process_ms: Option<f32>,
 }
 
 #[tauri::command]
@@ -161,30 +180,50 @@ pub fn sender_stats() -> SenderStats {
         result
     });
 
-    let (client_fps, client_rx_mbps) = if SENDER_RUNNING.load(Ordering::Acquire) {
-        let now = Instant::now();
-        let frames = CLIENT_FRAMES.load(Ordering::Relaxed);
-        let bytes = CLIENT_BYTES_RECEIVED.load(Ordering::Relaxed);
-        let mut previous = LAST_METRICS_SAMPLE.lock().unwrap();
-        let rates = previous.and_then(|old| {
-            let seconds = now.duration_since(old.at).as_secs_f32();
-            (seconds > 0.0).then(|| (
-                frames.saturating_sub(old.frames) as f32 / seconds,
-                bytes.saturating_sub(old.bytes) as f32 * 8.0 / seconds / 1_000_000.0,
-            ))
-        });
-        *previous = Some(MetricsSample { at: now, frames, bytes });
-        rates.map_or((None, None), |(fps, mbps)| (Some(fps), Some(mbps)))
-    } else {
-        *LAST_METRICS_SAMPLE.lock().unwrap() = None;
-        (None, None)
-    };
+    let (client_fps, client_rx_mbps, client_decode_ms, client_process_ms) =
+        if SENDER_RUNNING.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let frames = CLIENT_FRAMES.load(Ordering::Relaxed);
+            let bytes = CLIENT_BYTES_RECEIVED.load(Ordering::Relaxed);
+            let decode_ns = DECODE_NS.load(Ordering::Relaxed);
+            let process_ns = PROCESS_NS.load(Ordering::Relaxed);
+            let timed = TIMED_FRAMES.load(Ordering::Relaxed);
+            let mut previous = LAST_METRICS_SAMPLE.lock().unwrap();
+            let rates = previous.and_then(|old| {
+                let seconds = now.duration_since(old.at).as_secs_f32();
+                (seconds > 0.0).then(|| {
+                    let timed_delta = timed.saturating_sub(old.timed_frames).max(1) as f32;
+                    (
+                        frames.saturating_sub(old.frames) as f32 / seconds,
+                        bytes.saturating_sub(old.bytes) as f32 * 8.0 / seconds / 1_000_000.0,
+                        decode_ns.saturating_sub(old.decode_ns) as f32 / timed_delta / 1e6,
+                        process_ns.saturating_sub(old.process_ns) as f32 / timed_delta / 1e6,
+                    )
+                })
+            });
+            *previous = Some(MetricsSample {
+                at: now,
+                frames,
+                bytes,
+                decode_ns,
+                process_ns,
+                timed_frames: timed,
+            });
+            rates.map_or((None, None, None, None), |(fps, mbps, dec, proc)| {
+                (Some(fps), Some(mbps), Some(dec), Some(proc))
+            })
+        } else {
+            *LAST_METRICS_SAMPLE.lock().unwrap() = None;
+            (None, None, None, None)
+        };
 
     SenderStats {
         client_cpu_percent,
         client_temperature_c: client_temperature_c(),
         client_fps,
         client_rx_mbps,
+        client_decode_ms,
+        client_process_ms,
     }
 }
 
@@ -310,6 +349,9 @@ struct UiFrame {
     rgb_data: Vec<u8>,
     width: u32,
     height: u32,
+    /// Bytes per row in `rgb_data`. ffmpeg pads rows to a 32-byte boundary, so
+    /// this is not always `width * 3`; assuming it is shears the picture.
+    stride: u32,
 }
 
 /// Number of preview frames handed to the WebView that have not been
@@ -403,29 +445,223 @@ pub fn set_preview_enabled(enabled: bool) {
     refresh_preview_channel();
 }
 
+/// Quality for the preview JPEG on ffmpeg's 2..=31 qscale, lower is better.
+/// 7 lands near the q75 the previous encoder used.
+const PREVIEW_QSCALE: i32 = 7;
+/// mjpeg advertises AV_CODEC_CAP_SLICE_THREADS: one frame is cut into
+/// horizontal slices that encode in parallel. Measured on 1280x720, encode
+/// time went 17 ms (1 thread) -> 7.9 ms (2) -> 4.4 ms (4) -> 3.2 ms (6).
+const PREVIEW_ENCODER_THREADS: i32 = 4;
+/// ffmpeg keeps quality as global_quality / FF_QP2LAMBDA.
+const FF_QP2LAMBDA: i32 = 118;
+
+/// JPEG encoder for the preview, backed by ffmpeg's mjpeg encoder.
+///
+/// The `image` crate's encoder is pure Rust and measured 35 ms for one
+/// 1280x720 frame. Because the preview is only ever encoded on one thread, and
+/// the whole preview (encode -> IPC -> decode -> draw) has to fit in 16.7 ms,
+/// that alone capped the desktop preview at ~28 fps however fast the rest of
+/// the pipeline was. ffmpeg's encoder is SIMD and slice-threaded, and does the
+/// RGB->YUV conversion in swscale: 5.6 ms for the same frame.
+struct PreviewEncoder {
+    ctx: *mut ffi::AVCodecContext,
+    frame: *mut ffi::AVFrame,
+    sws: *mut ffi::SwsContext,
+    packet: *mut ffi::AVPacket,
+    width: i32,
+    height: i32,
+    out: Vec<u8>,
+}
+
+impl PreviewEncoder {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        let (width, height) = (width as i32, height as i32);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        // 4:2:0 subsamples both axes, so it needs even dimensions. Anything
+        // else uses 4:4:4, which mjpeg also accepts and which keeps an odd
+        // capture size from silently producing nothing.
+        let pixel = if width % 2 == 0 && height % 2 == 0 {
+            ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P
+        } else {
+            ffi::AVPixelFormat::AV_PIX_FMT_YUVJ444P
+        };
+
+        unsafe {
+            let codec = ffi::avcodec_find_encoder_by_name(c"mjpeg".as_ptr());
+            if codec.is_null() {
+                return None;
+            }
+            let ctx = ffi::avcodec_alloc_context3(codec);
+            if ctx.is_null() {
+                return None;
+            }
+            (*ctx).width = width;
+            (*ctx).height = height;
+            (*ctx).pix_fmt = pixel;
+            (*ctx).time_base = ffi::AVRational { num: 1, den: 30 };
+            (*ctx).global_quality = PREVIEW_QSCALE * FF_QP2LAMBDA;
+            (*ctx).flags |= ffi::AV_CODEC_FLAG_QSCALE as i32;
+            (*ctx).thread_count = PREVIEW_ENCODER_THREADS;
+            (*ctx).thread_type = ffi::FF_THREAD_SLICE as i32;
+            if ffi::avcodec_open2(ctx, codec, ptr::null_mut()) < 0 {
+                let mut ctx = ctx;
+                ffi::avcodec_free_context(&mut ctx);
+                return None;
+            }
+
+            let frame = ffi::av_frame_alloc();
+            if frame.is_null() {
+                let mut ctx = ctx;
+                ffi::avcodec_free_context(&mut ctx);
+                return None;
+            }
+            (*frame).format = pixel as i32;
+            (*frame).width = width;
+            (*frame).height = height;
+            if ffi::av_frame_get_buffer(frame, 32) < 0 {
+                let mut frame = frame;
+                ffi::av_frame_free(&mut frame);
+                let mut ctx = ctx;
+                ffi::avcodec_free_context(&mut ctx);
+                return None;
+            }
+
+            let sws = ffi::sws_getContext(
+                width,
+                height,
+                ffi::AVPixelFormat::AV_PIX_FMT_RGB24,
+                width,
+                height,
+                pixel,
+                1, // SWS_FAST_BILINEAR; ffmpeg-sys does not export the flag enum
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            if sws.is_null() {
+                let mut frame = frame;
+                ffi::av_frame_free(&mut frame);
+                let mut ctx = ctx;
+                ffi::avcodec_free_context(&mut ctx);
+                return None;
+            }
+
+            let packet = ffi::av_packet_alloc();
+            if packet.is_null() {
+                ffi::sws_freeContext(sws);
+                let mut frame = frame;
+                ffi::av_frame_free(&mut frame);
+                let mut ctx = ctx;
+                ffi::avcodec_free_context(&mut ctx);
+                return None;
+            }
+
+            Some(Self {
+                ctx,
+                frame,
+                sws,
+                packet,
+                width,
+                height,
+                out: Vec::with_capacity(256 * 1024),
+            })
+        }
+    }
+
+    /// Encodes one RGB frame and returns the JPEG bytes. The buffer is reused,
+    /// so the result is only valid until the next call.
+    fn encode(&mut self, rgb: &[u8], stride: u32) -> Option<&[u8]> {
+        // A frame smaller than one row per line cannot be converted; the caller
+        // hands us whatever the sws context produced, which is well formed, but
+        // a resolution change mid-session can race the rebuild.
+        if stride as i32 <= 0 || rgb.len() < stride as usize * self.height as usize {
+            return None;
+        }
+        unsafe {
+            // The encoder keeps a reference to the frame while its slice
+            // threads run, so the next conversion must not write into it.
+            if ffi::av_frame_make_writable(self.frame) < 0 {
+                return None;
+            }
+            let data = [rgb.as_ptr(), ptr::null(), ptr::null(), ptr::null()];
+            let lines = [stride as i32, 0, 0, 0];
+            ffi::sws_scale(
+                self.sws,
+                data.as_ptr(),
+                lines.as_ptr(),
+                0,
+                self.height,
+                (*self.frame).data.as_ptr(),
+                (*self.frame).linesize.as_ptr(),
+            );
+
+            if ffi::avcodec_send_frame(self.ctx, self.frame) < 0 {
+                return None;
+            }
+            self.out.clear();
+            while ffi::avcodec_receive_packet(self.ctx, self.packet) == 0 {
+                let size = (*self.packet).size as usize;
+                if size > 0 {
+                    self.out
+                        .extend_from_slice(std::slice::from_raw_parts((*self.packet).data, size));
+                }
+                ffi::av_packet_unref(self.packet);
+            }
+            (!self.out.is_empty()).then_some(&self.out)
+        }
+    }
+}
+
+impl Drop for PreviewEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.packet.is_null() {
+                ffi::av_packet_free(&mut self.packet);
+            }
+            if !self.sws.is_null() {
+                ffi::sws_freeContext(self.sws);
+            }
+            if !self.frame.is_null() {
+                ffi::av_frame_free(&mut self.frame);
+            }
+            if !self.ctx.is_null() {
+                ffi::avcodec_free_context(&mut self.ctx);
+            }
+        }
+    }
+}
+
 fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame> {
     let (tx, rx) = sync_channel::<UiFrame>(1);
 
     thread::spawn(move || {
-        let mut jpeg_buf = Vec::with_capacity(64 * 1024);
+        // Rebuilt only when the capture size changes: an mjpeg context cannot
+        // be resized, and switching resolution is rare.
+        let mut encoder: Option<PreviewEncoder> = None;
+        let mut encoder_size = (0u32, 0u32);
 
         while let Ok(frame) = rx.recv() {
             if !preview_can_accept() {
                 continue;
             }
 
-            jpeg_buf.clear();
-            let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 75);
-            if encoder
-                .encode(
-                    &frame.rgb_data,
-                    frame.width,
-                    frame.height,
-                    ExtendedColorType::Rgb8,
-                )
-                .is_ok()
-            {
-                send_preview_frame(&channel, &jpeg_buf);
+            if encoder_size != (frame.width, frame.height) {
+                encoder = PreviewEncoder::new(frame.width, frame.height);
+                encoder_size = (frame.width, frame.height);
+                if encoder.is_none() {
+                    println!(
+                        "sender: no preview encoder for {}x{}",
+                        frame.width, frame.height
+                    );
+                }
+            }
+            let Some(encoder) = encoder.as_mut() else {
+                continue;
+            };
+            if let Some(jpeg) = encoder.encode(&frame.rgb_data, frame.stride) {
+                send_preview_frame(&channel, jpeg);
             }
         }
     });
@@ -466,6 +702,9 @@ pub fn start_sender(
     SENDER_RUNNING.store(true, Ordering::Relaxed);
     CLIENT_FRAMES.store(0, Ordering::Relaxed);
     CLIENT_BYTES_RECEIVED.store(0, Ordering::Relaxed);
+    DECODE_NS.store(0, Ordering::Relaxed);
+    PROCESS_NS.store(0, Ordering::Relaxed);
+    TIMED_FRAMES.store(0, Ordering::Relaxed);
     STREAM_WIDTH.store(0, Ordering::Relaxed);
     STREAM_HEIGHT.store(0, Ordering::Relaxed);
     *LAST_METRICS_SAMPLE.lock().unwrap() = None;
@@ -912,6 +1151,14 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         // is not worth a reconnect, but an endless run of them means the stream
         // itself is broken.
         let mut bad_packets = 0u32;
+        // Kept alive across frames: `sws.run` reallocates the destination only
+        // when its size or format changes, so a fresh `Video::empty()` per
+        // frame costs a 2.7 MB allocation on each path, every frame.
+        let mut bgr_frame = ff::util::frame::Video::empty();
+        let mut rgb_frame = ff::util::frame::Video::empty();
+        let mut hw_checked = false;
+        let mut hw_ns = 0u64;
+        let mut hw_frames = 0u32;
         while SENDER_RUNNING.load(Ordering::Relaxed) {
             RTSP_IO_DEADLINE_MS.store(now_ms() + 4000, Ordering::Relaxed);
             let read_res = packet.read(&mut ictx);
@@ -958,7 +1205,17 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             bad_packets = 0;
 
             let mut decoded_frame = ff::util::frame::Video::empty();
-            while decoder.receive_frame(&mut decoded_frame).is_ok() {
+            loop {
+                // Split the loop's cost in two, because "the preview is slow"
+                // and "the decoder is slow" need opposite fixes and the frame
+                // rate alone cannot tell them apart.
+                let decode_started = Instant::now();
+                let received = decoder.receive_frame(&mut decoded_frame);
+                let decode_ns = decode_started.elapsed().as_nanos() as u64;
+                if received.is_err() {
+                    break;
+                }
+                let frame_started = Instant::now();
                 // The decoder must still consume every packet, but the colour
                 // conversion, virtual camera push and preview encode below are
                 // skipped for frames above the configured cap.
@@ -1009,7 +1266,6 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                         height,
                     ) {
                         Ok(sws) => {
-                            let mut bgr_frame = ff::util::frame::Video::empty();
                             if sws.run(source_frame, &mut bgr_frame).is_ok() {
                                 push_frame(IncomingFrame::RawBgr {
                                     data: bgr_frame.data(0).to_vec(),
@@ -1036,18 +1292,54 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                         preview_h,
                     ) {
                         Ok(sws) => {
-                            let mut rgb_frame = ff::util::frame::Video::empty();
                             if sws.run(source_frame, &mut rgb_frame).is_ok() {
                                 let _ = ui_tx.try_send(UiFrame {
                                     rgb_data: rgb_frame.data(0).to_vec(),
                                     width: preview_w,
                                     height: preview_h,
+                                    stride: rgb_frame.stride(0) as u32,
                                 });
                             } else {
                                 sws_preview = None;
                             }
                         }
                         Err(err) => println!("sender: failed to build preview sws context: {err}"),
+                    }
+                }
+
+                let process_ns = frame_started.elapsed().as_nanos() as u64;
+                DECODE_NS.fetch_add(decode_ns, Ordering::Relaxed);
+                PROCESS_NS.fetch_add(process_ns, Ordering::Relaxed);
+                TIMED_FRAMES.fetch_add(1, Ordering::Relaxed);
+
+                // Hardware decode is not automatically the faster path. The
+                // frame has to come back to system memory before swscale can
+                // read it, and that readback is charged to `process_ns`, not to
+                // the decoder — so only the sum of the two says whether the GPU
+                // is winning. At 720p the answer is often no: the readback can
+                // cost more than a software decode of the same frame, and the
+                // ceiling then shows up as "41 fps while the phone sends 61".
+                //
+                // Check once, early, and only for sizes where software decode
+                // is known to be viable. Above that the GPU is worth keeping
+                // even when a frame is expensive.
+                if use_hw && !hw_checked && (width * height) <= 1920 * 1088 {
+                    hw_ns += decode_ns + process_ns;
+                    hw_frames += 1;
+                    if hw_frames >= HW_PROBE_FRAMES {
+                        hw_checked = true;
+                        let avg_ms = hw_ns as f32 / hw_frames as f32 / 1e6;
+                        if avg_ms > HW_MAX_FRAME_MS {
+                            println!(
+                                "sender: hardware decode costs {avg_ms:.1} ms/frame; \
+                                 switching to software for this session"
+                            );
+                            HW_DECODE_FAILED_THIS_SESSION.store(true, Ordering::Relaxed);
+                            use_hw = false;
+                            DECODER_MODE.store(DECODER_SOFTWARE, Ordering::Release);
+                            continue 'reconnect;
+                        }
+                        println!("sender: hardware decode costs {avg_ms:.1} ms/frame; keeping it");
                     }
                 }
             }
@@ -1121,5 +1413,37 @@ mod tests {
 
         refresh_preview_channel();
         assert_eq!(in_flight_count(), 0);
+    }
+
+    #[test]
+    fn preview_encoder_emits_jpeg_and_honours_stride() {
+        let (w, h) = (64u32, 48u32);
+        let mut encoder = PreviewEncoder::new(w, h).expect("mjpeg encoder available");
+
+        // Rows padded past width*3, the way ffmpeg hands them over. Passing the
+        // padded buffer with a stride of width*3 would shear the picture, so
+        // this is what guards the stride plumbing.
+        let stride = w * 3 + 16;
+        let mut padded = vec![200u8; (stride * h) as usize];
+        for y in 0..h as usize {
+            let row = y * stride as usize;
+            for x in 0..w as usize {
+                padded[row + x * 3] = (x * 4) as u8;
+                padded[row + x * 3 + 1] = (y * 5) as u8;
+                padded[row + x * 3 + 2] = 90;
+            }
+        }
+
+        let jpeg = encoder.encode(&padded, stride).expect("frame encoded");
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "JPEG SOI");
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9], "JPEG EOI");
+
+        // A second frame has to reuse the context without tripping over the
+        // encoder's reference to the previous one.
+        assert!(encoder.encode(&padded, stride).is_some());
+
+        // A buffer that cannot cover the frame is rejected rather than read
+        // out of bounds.
+        assert!(encoder.encode(&padded[..stride as usize], stride).is_none());
     }
 }

@@ -104,6 +104,8 @@ export default {
     send: "上行",
     receive: "下行",
     temp: "温度",
+    decode: "解码",
+    process: "转换",
     charging: "充电中",
     notCharging: "未充电",
   },

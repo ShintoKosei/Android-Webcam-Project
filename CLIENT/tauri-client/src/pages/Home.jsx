@@ -1984,6 +1984,7 @@ function Home() {
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.cpu")}</span><span>{formatStat(stats.client_cpu_percent, "%")}</span></div>
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.temp")}</span><span>{formatStat(stats.client_temperature_c, "°C")}</span></div>
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.fps")}</span><span>{formatStat(stats.client_fps, " fps")}</span></div>
+                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.decode")}</span><span>{formatStat(stats.client_decode_ms, " ms")} / {formatStat(stats.client_process_ms, " ms")}</span></div>
                   <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.receive")}</span><span>{formatStat(stats.client_rx_mbps, " Mbps")}</span></div>
                 </div>
                 {stats.mobile_encoder && String(stats.mobile_encoder).includes(":") && (
