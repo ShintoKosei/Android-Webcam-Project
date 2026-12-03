@@ -43,11 +43,11 @@ const EMPTY_STATS = {
   mobile_encoder: null,
   mobile_fps_range: null,
   client_cpu_percent: null,
-  client_temperature_c: null,
   client_fps: null,
   client_rx_mbps: null,
   client_decode_ms: null,
   client_process_ms: null,
+  client_latency_ms: null,
 };
 
 function Home() {
@@ -1310,6 +1310,59 @@ function Home() {
       ? "—"
       : `${Number(value).toFixed(digits)}${unit}`;
 
+  // A stats row only earns a line if there is a number behind it. The phone
+  // sends the newer fields only from a matching app build, and a column of
+  // dashes is noise, so a null value drops its row instead of printing "—".
+  const statText = (value, unit, digits = 1) =>
+    value == null || !Number.isFinite(Number(value))
+      ? null
+      : `${Number(value).toFixed(digits)}${unit}`;
+
+  const phoneRows = [
+    { label: t("stats.cpu"), value: statText(stats.mobile_cpu_percent, "%") },
+    { label: t("stats.batteryTemp"), value: statText(stats.mobile_battery_temp_c, "°C") },
+    { label: t("stats.capture"), value: statText(stats.mobile_capture_fps, " fps") },
+    {
+      label: t("stats.encode"),
+      value: (() => {
+        const encoded = statText(stats.mobile_encode_ms, " ms");
+        if (encoded == null) return null;
+        const kind = stats.mobile_encoder
+          ? ` · ${String(stats.mobile_encoder).split(":")[0]}`
+          : "";
+        return `${encoded}${kind}`;
+      })(),
+    },
+    { label: t("stats.fps"), value: statText(stats.mobile_fps, " fps") },
+    {
+      label: t("stats.frame"),
+      value:
+        stats.mobile_frame_bytes == null
+          ? null
+          : `${Math.round(Number(stats.mobile_frame_bytes) / 1024)} KB`,
+    },
+    { label: t("stats.send"), value: statText(stats.mobile_bandwidth_mbps, " Mbps") },
+  ].filter((row) => row.value != null);
+
+  const clientRows = [
+    { label: t("stats.cpu"), value: statText(stats.client_cpu_percent, "%") },
+    { label: t("stats.fps"), value: statText(stats.client_fps, " fps") },
+    {
+      label: t("stats.latency"),
+      value: statText(stats.client_latency_ms, " ms"),
+      hint: t("stats.latencyHint"),
+    },
+    {
+      label: t("stats.decode"),
+      value:
+        stats.client_decode_ms == null && stats.client_process_ms == null
+          ? null
+          : `${formatStat(stats.client_decode_ms, " ms")} / ${formatStat(stats.client_process_ms, " ms")}`,
+      hint: t("stats.decodeHint"),
+    },
+    { label: t("stats.receive"), value: statText(stats.client_rx_mbps, " Mbps") },
+  ].filter((row) => row.value != null);
+
   const statusStateLabel =
     {
       idle: t("status.stateIdle"),
@@ -1330,8 +1383,12 @@ function Home() {
     <>
       <div className="flex h-screen bg-slate-950 text-slate-200">
         {/* Sidebar */}
-        <aside className="w-80 glass border-r border-slate-800 p-6 flex flex-col gap-6 z-10 overflow-y-auto">
-          <div className="flex items-center justify-between gap-3">
+        {/* Fixed-height column in three bands: header, scrolling controls,
+            pinned status. Scrolling the sidebar as a whole — the old layout —
+            pushed the live numbers out of view exactly when the control list
+            was at its tallest, which is when they matter most. */}
+        <aside className="w-80 shrink-0 glass border-r border-slate-800 flex flex-col min-h-0 z-10">
+          <div className="flex shrink-0 items-center justify-between gap-3 px-5 pt-5 pb-4">
             <div className="flex min-w-0 items-center gap-3">
               <div className="w-10 h-10 bg-brand-500 rounded-xl flex items-center justify-center shadow-lg shadow-brand-500/20">
                 <svg
@@ -1366,7 +1423,7 @@ function Home() {
             </button>
           </div>
 
-          <hr className="border-slate-800" />
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto border-t border-slate-800 px-5 py-4">
 
           <div className="space-y-4">
             <div className="space-y-2">
@@ -2002,7 +2059,9 @@ function Home() {
 
           </div>
 
-          <div className="mt-auto p-4 bg-slate-900/80 rounded-xl border border-slate-800/50 shrink-0">
+          </div>
+
+          <div className="shrink-0 max-h-[50%] overflow-y-auto border-t border-slate-800 bg-slate-950/60 px-4 py-3">
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs text-slate-400">{t("stats.title")}</span>
               <div className="flex items-center gap-2">
@@ -2035,40 +2094,63 @@ function Home() {
               {t(status.key, status.vars)}
             </div>
             {isConnected && showStats && (
-              <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-800 pt-3 text-[11px]">
-                <div className="col-span-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">{t("stats.live")}</div>
-                <div className="space-y-1">
-                  <div className="font-semibold text-slate-300 flex justify-between">{t("stats.phone")} <span className="flex" ><svg aria-label={stats.mobile_is_charging ? t("stats.charging") : t("stats.notCharging")} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
-                    <rect x="1" y="2" width="22" height="12" rx="2" stroke="currentColor" strokeWidth="1.5" />
-                    <rect x="3" y="4" width={`${Math.max(0, Math.min(100, Number(stats.mobile_battery_level_percent) || 0)) * 0.18}`} height="8" rx="1" fill={stats.mobile_is_charging ? "#34d399" : "currentColor"} />
-                    <path d="M24.5 5.5v5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                    {stats.mobile_is_charging && <path d="m12 3.5-3 5h2.5l-.5 4 4-5.5h-2.7L14 3.5z" fill="#020617" />}
-                  </svg>{formatStat(stats.mobile_battery_level_percent, "%", 0)}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.cpu")}</span><span>{formatStat(stats.mobile_cpu_percent, "%")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.batteryTemp")}</span><span>{formatStat(stats.mobile_battery_temp_c, "°C")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.capture")}</span><span>{formatStat(stats.mobile_capture_fps, " fps")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.encode")}</span><span>{formatStat(stats.mobile_encode_ms, " ms")}{stats.mobile_encoder ? ` (${String(stats.mobile_encoder).split(":")[0]})` : ""}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.fps")}</span><span>{formatStat(stats.mobile_fps, " fps")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.frame")}</span><span>{stats.mobile_frame_bytes == null ? "—" : `${Math.round(Number(stats.mobile_frame_bytes) / 1024)} KB`}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.send")}</span><span>{formatStat(stats.mobile_bandwidth_mbps, " Mbps")}</span></div>
-                </div>
-                <div className="space-y-1">
-                  <div className="font-semibold text-slate-300">{t("stats.client")}</div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.cpu")}</span><span>{formatStat(stats.client_cpu_percent, "%")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.temp")}</span><span>{formatStat(stats.client_temperature_c, "°C")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.fps")}</span><span>{formatStat(stats.client_fps, " fps")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.decode")}</span><span>{formatStat(stats.client_decode_ms, " ms")} / {formatStat(stats.client_process_ms, " ms")}</span></div>
-                  <div className="flex justify-between gap-2"><span className="text-slate-400">{t("stats.receive")}</span><span>{formatStat(stats.client_rx_mbps, " Mbps")}</span></div>
+              <div className="mt-3 space-y-2 border-t border-slate-800 pt-3 text-[11px]">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">{t("stats.live")}</div>
+                <div className="space-y-1.5">
+                  <div className="rounded-lg border border-slate-800/70 bg-slate-900/50 px-2.5 py-1.5">
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-300">{t("stats.phone")}</span>
+                      <span
+                        className="flex items-center gap-1 text-slate-300"
+                        title={stats.mobile_is_charging ? t("stats.charging") : t("stats.notCharging")}
+                      >
+                        <svg aria-label={stats.mobile_is_charging ? t("stats.charging") : t("stats.notCharging")} role="img" viewBox="0 0 28 16" className="h-4 w-7 px-1" fill="none">
+                          <rect x="1" y="2" width="22" height="12" rx="2" stroke="currentColor" strokeWidth="1.5" />
+                          <rect x="3" y="4" width={`${Math.max(0, Math.min(100, Number(stats.mobile_battery_level_percent) || 0)) * 0.18}`} height="8" rx="1" fill={stats.mobile_is_charging ? "#34d399" : "currentColor"} />
+                          <path d="M24.5 5.5v5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                          {stats.mobile_is_charging && <path d="m12 3.5-3 5h2.5l-.5 4 4-5.5h-2.7L14 3.5z" fill="#020617" />}
+                        </svg>
+                        {formatStat(stats.mobile_battery_level_percent, "%", 0)}
+                      </span>
+                    </div>
+                    {phoneRows.length > 0 ? (
+                      <dl className="space-y-0.5">
+                        {phoneRows.map((row) => (
+                          <div key={row.label} className="flex items-baseline justify-between gap-2">
+                            <dt className="shrink-0 text-slate-400">{row.label}</dt>
+                            <dd className="truncate font-mono tabular-nums text-slate-200">{row.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    ) : (
+                      <p className="text-[10px] leading-relaxed text-slate-500">{t("stats.unavailable")}</p>
+                    )}
+                  </div>
+                  <div className="rounded-lg border border-slate-800/70 bg-slate-900/50 px-2.5 py-1.5">
+                    <div className="mb-1 font-semibold text-slate-300">{t("stats.client")}</div>
+                    {clientRows.length > 0 ? (
+                      <dl className="space-y-0.5">
+                        {clientRows.map((row) => (
+                          <div key={row.label} className="flex items-baseline justify-between gap-2" title={row.hint || undefined}>
+                            <dt className="shrink-0 text-slate-400">{row.label}</dt>
+                            <dd className="truncate font-mono tabular-nums text-slate-200">{row.value}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    ) : (
+                      <p className="text-[10px] leading-relaxed text-slate-500">{t("stats.unavailable")}</p>
+                    )}
+                  </div>
                 </div>
                 {stats.mobile_encoder && String(stats.mobile_encoder).includes(":") && (
-                  <div className="col-span-2 break-words text-[10px] leading-tight text-amber-400/80">
+                  <p className="break-words text-[10px] leading-tight text-amber-400/80">
                     {String(stats.mobile_encoder).replace(/^sw:\s*/, "")}
-                  </div>
+                  </p>
                 )}
                 {stats.mobile_fps_range && (
-                  <div className="col-span-2 break-words text-[10px] leading-tight text-sky-400/70">
+                  <p className="break-words text-[10px] leading-tight text-sky-400/70">
                     {String(stats.mobile_fps_range)}
-                  </div>
+                  </p>
                 )}
               </div>
             )}

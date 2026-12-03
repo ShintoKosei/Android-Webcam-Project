@@ -73,6 +73,13 @@ static DECODE_NS: AtomicU64 = AtomicU64::new(0);
 /// to the preview encoder, summed over the same frames.
 static PROCESS_NS: AtomicU64 = AtomicU64::new(0);
 static TIMED_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds of delay between a frame's position in the stream and the
+/// moment it reaches the preview, in microseconds, summed over frames.
+static LATENCY_US: AtomicU64 = AtomicU64::new(0);
+/// Frames that contributed to `LATENCY_US`. Kept separate from `TIMED_FRAMES`
+/// because a stream without usable timestamps still times decode and process
+/// but cannot contribute a latency sample.
+static LATENCY_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Upper bound for frames handed to the virtual camera and the preview, in
 /// frames per second. 0 means "follow the phone" (no limiting).
@@ -157,6 +164,8 @@ struct MetricsSample {
     decode_ns: u64,
     process_ns: u64,
     timed_frames: u64,
+    latency_us: u64,
+    latency_frames: u64,
 }
 
 static LAST_CPU_SNAPSHOT: Mutex<Option<CpuSnapshot>> = Mutex::new(None);
@@ -165,7 +174,6 @@ static LAST_METRICS_SAMPLE: Mutex<Option<MetricsSample>> = Mutex::new(None);
 #[derive(Serialize)]
 pub struct SenderStats {
     client_cpu_percent: Option<f32>,
-    client_temperature_c: Option<f32>,
     client_fps: Option<f32>,
     client_rx_mbps: Option<f32>,
     /// Milliseconds per frame inside the decoder.
@@ -174,6 +182,14 @@ pub struct SenderStats {
     /// the preview hand-off. The decoder and this run on the same thread, so
     /// their sum against 16.7 ms is what decides whether 60 fps is reachable.
     client_process_ms: Option<f32>,
+    /// Milliseconds a frame spends between leaving the phone and reaching the
+    /// preview: how far behind the live edge it already was when it left the
+    /// decoder (the stream's own timestamps say this exactly, without any clock
+    /// sync) plus the decode and conversion this machine adds on top.
+    ///
+    /// This is the part of the delay the client can see and fix. Camera
+    /// exposure and the phone's encode are upstream of it and are not included.
+    client_latency_ms: Option<f32>,
 }
 
 #[tauri::command]
@@ -189,7 +205,7 @@ pub fn sender_stats() -> SenderStats {
         result
     });
 
-    let (client_fps, client_rx_mbps, client_decode_ms, client_process_ms) =
+    let (client_fps, client_rx_mbps, client_decode_ms, client_process_ms, client_latency_ms) =
         if SENDER_RUNNING.load(Ordering::Acquire) {
             let now = Instant::now();
             let frames = CLIENT_FRAMES.load(Ordering::Relaxed);
@@ -197,16 +213,24 @@ pub fn sender_stats() -> SenderStats {
             let decode_ns = DECODE_NS.load(Ordering::Relaxed);
             let process_ns = PROCESS_NS.load(Ordering::Relaxed);
             let timed = TIMED_FRAMES.load(Ordering::Relaxed);
+            let latency_us = LATENCY_US.load(Ordering::Relaxed);
+            let latency_frames = LATENCY_FRAMES.load(Ordering::Relaxed);
             let mut previous = LAST_METRICS_SAMPLE.lock().unwrap();
             let rates = previous.and_then(|old| {
                 let seconds = now.duration_since(old.at).as_secs_f32();
                 (seconds > 0.0).then(|| {
                     let timed_delta = timed.saturating_sub(old.timed_frames).max(1) as f32;
+                    let latency_delta = latency_frames.saturating_sub(old.latency_frames);
                     (
                         frames.saturating_sub(old.frames) as f32 / seconds,
                         bytes.saturating_sub(old.bytes) as f32 * 8.0 / seconds / 1_000_000.0,
                         decode_ns.saturating_sub(old.decode_ns) as f32 / timed_delta / 1e6,
                         process_ns.saturating_sub(old.process_ns) as f32 / timed_delta / 1e6,
+                        (latency_delta > 0).then(|| {
+                            latency_us.saturating_sub(old.latency_us) as f32
+                                / latency_delta as f32
+                                / 1000.0
+                        }),
                     )
                 })
             });
@@ -217,22 +241,24 @@ pub fn sender_stats() -> SenderStats {
                 decode_ns,
                 process_ns,
                 timed_frames: timed,
+                latency_us,
+                latency_frames,
             });
-            rates.map_or((None, None, None, None), |(fps, mbps, dec, proc)| {
-                (Some(fps), Some(mbps), Some(dec), Some(proc))
+            rates.map_or((None, None, None, None, None), |(fps, mbps, dec, proc, lat)| {
+                (Some(fps), Some(mbps), Some(dec), Some(proc), lat)
             })
         } else {
             *LAST_METRICS_SAMPLE.lock().unwrap() = None;
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
 
     SenderStats {
         client_cpu_percent,
-        client_temperature_c: client_temperature_c(),
         client_fps,
         client_rx_mbps,
         client_decode_ms,
         client_process_ms,
+        client_latency_ms,
     }
 }
 
@@ -281,19 +307,6 @@ fn current_cpu_snapshot() -> Option<CpuSnapshot> {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 fn current_cpu_snapshot() -> Option<CpuSnapshot> { None }
-
-#[cfg(target_os = "linux")]
-fn client_temperature_c() -> Option<f32> {
-    let zones = std::fs::read_dir("/sys/class/thermal").ok()?;
-    zones.filter_map(Result::ok).filter(|entry| entry.file_name().to_string_lossy().starts_with("thermal_zone"))
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join("temp")).ok())
-        .filter_map(|raw| raw.trim().parse::<f32>().ok())
-        .map(|value| if value.abs() > 1000.0 { value / 1000.0 } else { value })
-        .find(|value| (0.0..=150.0).contains(value))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn client_temperature_c() -> Option<f32> { None }
 
 #[tauri::command]
 pub fn sender_is_running() -> bool {
@@ -723,6 +736,8 @@ pub fn start_sender(
     DECODE_NS.store(0, Ordering::Relaxed);
     PROCESS_NS.store(0, Ordering::Relaxed);
     TIMED_FRAMES.store(0, Ordering::Relaxed);
+    LATENCY_US.store(0, Ordering::Relaxed);
+    LATENCY_FRAMES.store(0, Ordering::Relaxed);
     STREAM_WIDTH.store(0, Ordering::Relaxed);
     STREAM_HEIGHT.store(0, Ordering::Relaxed);
     *LAST_METRICS_SAMPLE.lock().unwrap() = None;
@@ -993,6 +1008,9 @@ fn open_rtsp_stream(
         usize,
         ff::decoder::Video,
         Option<ffi::AVHWDeviceType>,
+        // The stream's own time base, needed to turn packet timestamps into
+        // milliseconds for the latency readout.
+        ff::Rational,
     ),
     ff::Error,
 > {
@@ -1018,6 +1036,7 @@ fn open_rtsp_stream(
         .best(ff::media::Type::Video)
         .ok_or(ff::Error::StreamNotFound)?;
     let video_stream_index = video_stream.index();
+    let time_base = video_stream.time_base();
     let codec_params = video_stream.parameters();
 
     let decoder_codec =
@@ -1050,7 +1069,7 @@ fn open_rtsp_stream(
         }
     }
 
-    Ok((ictx, video_stream_index, decoder, active_hwaccel))
+    Ok((ictx, video_stream_index, decoder, active_hwaccel, time_base))
 }
 
 struct SwsSlot {
@@ -1164,7 +1183,7 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         // lease arrives. After a full camera release, it can take longer than
         // a few quick connection attempts to reopen, so keep trying until the
         // user no longer wants the feed.
-        let (mut ictx, video_stream_index, mut decoder, active_hwaccel) = loop {
+        let (mut ictx, video_stream_index, mut decoder, active_hwaccel, time_base) = loop {
             if !SENDER_RUNNING.load(Ordering::Acquire) {
                 break 'reconnect;
             }
@@ -1207,6 +1226,13 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         let mut hw_checked = false;
         let mut hw_ns = 0u64;
         let mut hw_frames = 0u32;
+        // Highest timestamp handed to the decoder so far, in stream time units.
+        // The gap between it and a frame's own timestamp is how much video the
+        // pipeline is still holding — and because both numbers come from the
+        // phone's clock, reading it needs no clock sync between the two
+        // machines. Resets on every reconnect, which is what we want: the two
+        // ends of the gap must come from the same session.
+        let mut latest_pts: Option<i64> = None;
         while SENDER_RUNNING.load(Ordering::Relaxed) {
             RTSP_IO_DEADLINE_MS.store(now_ms() + 4000, Ordering::Relaxed);
             let read_res = packet.read(&mut ictx);
@@ -1222,6 +1248,9 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 continue;
             }
             CLIENT_BYTES_RECEIVED.fetch_add(packet.size() as u64, Ordering::Relaxed);
+            if let Some(pts) = packet.pts() {
+                latest_pts = Some(latest_pts.map_or(pts, |previous| previous.max(pts)));
+            }
 
             let send_result = decoder.send_packet(&packet);
             // The decoder keeps its own reference, so ours can go right away.
@@ -1364,6 +1393,24 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 DECODE_NS.fetch_add(decode_ns, Ordering::Relaxed);
                 PROCESS_NS.fetch_add(process_ns, Ordering::Relaxed);
                 TIMED_FRAMES.fetch_add(1, Ordering::Relaxed);
+
+                // Latency = how stale the frame already was when the decoder
+                // produced it + what this machine adds before it can be shown.
+                let backlog_us = match (decoded_frame.pts(), latest_pts) {
+                    (Some(frame_pts), Some(newest)) if newest >= frame_pts => {
+                        let units = (newest - frame_pts) as f64;
+                        let seconds = units * f64::from(time_base.numerator())
+                            / f64::from(time_base.denominator().max(1));
+                        // Anything past five seconds is a timestamp reset or a
+                        // corrupt packet, not a real delay.
+                        (seconds <= 5.0).then(|| (seconds * 1e6) as u64)
+                    }
+                    _ => None,
+                };
+                if let Some(backlog_us) = backlog_us {
+                    LATENCY_US.fetch_add(backlog_us + (decode_ns + process_ns) / 1000, Ordering::Relaxed);
+                    LATENCY_FRAMES.fetch_add(1, Ordering::Relaxed);
+                }
 
                 // Hardware decode is not automatically the faster path. The
                 // frame has to come back to system memory before swscale can

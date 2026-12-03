@@ -113,6 +113,11 @@ export default {
     temp: "Temp",
     decode: "Decode",
     process: "Convert",
+    latency: "Latency",
+    latencyHint:
+      "Client-side delay: how far behind the live edge a frame already was when the decoder produced it, plus the decode and conversion this machine adds. Camera exposure and the phone's encoder are not included.",
+    decodeHint: "Per-frame decode time / convert, virtual-camera push and preview encode time",
+    unavailable: "This build of the phone app does not report these yet.",
     charging: "Charging",
     notCharging: "Not charging",
   },

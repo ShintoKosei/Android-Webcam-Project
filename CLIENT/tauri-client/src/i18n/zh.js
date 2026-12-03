@@ -112,6 +112,11 @@ export default {
     temp: "温度",
     decode: "解码",
     process: "转换",
+    latency: "延迟",
+    latencyHint:
+      "本机侧延迟：帧从解码器出来时已经落后实时画面多久，加上解码和转换的耗时。不包含相机曝光与手机编码。",
+    decodeHint: "每帧的解码耗时 / 转换、推流与预览编码耗时",
+    unavailable: "这个版本的手机端应用还没有上报这些数据。",
     charging: "充电中",
     notCharging: "未充电",
   },
