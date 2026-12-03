@@ -41,7 +41,7 @@ pub fn run() {
             vc::cam_status,
             vc::cam_client_connected,
             vc::set_cam_active,
-            sender::set_hw_decode_enabled,
+            sender::set_decoder_mode,
             sender::start_sender,
             sender::stop_sender,
             sender::sender_is_running,

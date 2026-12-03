@@ -56,8 +56,14 @@ const DECODER_HARDWARE: u8 = 2;
 const DECODER_SOFTWARE: u8 = 3;
 static DECODER_MODE: AtomicU8 = AtomicU8::new(DECODER_NONE);
 
-static HW_DECODE_ENABLED: AtomicBool = AtomicBool::new(true);
 static HW_DECODE_FAILED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
+/// What the user asked for, as opposed to what this session ended up doing.
+/// 0 = auto (prefer the GPU, drop to software when it loses), 1 = hardware
+/// only, 2 = software only.
+const DECODER_PREF_AUTO: u8 = 0;
+const DECODER_PREF_HARDWARE: u8 = 1;
+const DECODER_PREF_SOFTWARE: u8 = 2;
+static DECODER_PREF: AtomicU8 = AtomicU8::new(DECODER_PREF_AUTO);
 
 static CLIENT_FRAMES: AtomicU64 = AtomicU64::new(0);
 static CLIENT_BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
@@ -669,13 +675,22 @@ fn spawn_ui_encoder(channel: Channel<InvokeResponseBody>) -> SyncSender<UiFrame>
     tx
 }
 
+/// Picks how frames are decoded. `auto` prefers the GPU but drops to software
+/// when a hardware frame turns out to cost more than a software one — the
+/// readback to system memory is charged to the same loop, so on a 720p stream
+/// the GPU can easily lose.
 #[tauri::command]
-pub fn set_hw_decode_enabled(enabled: bool) {
-    HW_DECODE_ENABLED.store(enabled, Ordering::Relaxed);
-    println!(
-        "sender: hardware decode {}",
-        if enabled { "enabled" } else { "disabled" }
-    );
+pub fn set_decoder_mode(mode: String) {
+    let pref = match mode.as_str() {
+        "hardware" => DECODER_PREF_HARDWARE,
+        "software" => DECODER_PREF_SOFTWARE,
+        _ => DECODER_PREF_AUTO,
+    };
+    DECODER_PREF.store(pref, Ordering::Relaxed);
+    // An explicit choice deserves a fresh attempt at the GPU, even if an
+    // earlier session in this process gave up on it.
+    HW_DECODE_FAILED_THIS_SESSION.store(false, Ordering::Relaxed);
+    println!("sender: decoder mode = {mode}");
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Deserialize)]
@@ -941,6 +956,31 @@ fn open_rtsp_input_interruptible(
     }
 }
 
+/// Opens the video decoder, choosing the threading model for the path we
+/// expect to take.
+///
+/// `avcodec_alloc_context3` leaves `thread_count` at 1, so a software decode
+/// runs on one core: 720p60 then costs about 18 ms a frame and the whole loop
+/// tops out near 40 fps however fast everything downstream is. Hardware
+/// decoders do the work on the GPU, so they get no frame threads - the
+/// combination is rejected outright.
+fn open_video_decoder(
+    params: &ff::codec::parameters::Parameters,
+    threaded: bool,
+) -> Result<ff::decoder::Video, ff::Error> {
+    let mut context = ff::codec::context::Context::from_parameters(params.clone())?;
+    if threaded {
+        // Frame threading delays output by one frame per thread, so more is not
+        // simply better: at 60 fps eight threads would hold the picture back
+        // by ~130 ms. Four is enough to turn an 18 ms single-core decode into
+        // ~5 ms while keeping the delay near 50 ms.
+        let mut threading = ff::codec::threading::Config::count(4);
+        threading.kind = ff::codec::threading::Type::Frame;
+        context.set_threading(threading);
+    }
+    context.decoder().video()
+}
+
 fn open_rtsp_stream(
     url: &str,
     use_hw: &mut bool,
@@ -980,8 +1020,7 @@ fn open_rtsp_stream(
     let decoder_codec =
         ff::decoder::find(codec_params.id()).ok_or(ff::Error::DecoderNotFound)?;
 
-    let context = ff::codec::context::Context::from_parameters(codec_params)?;
-    let mut decoder = context.decoder().video()?;
+    let mut decoder = open_video_decoder(&codec_params, !*use_hw)?;
 
     let mut active_hwaccel = None;
     if *use_hw {
@@ -1002,6 +1041,9 @@ fn open_rtsp_stream(
         if active_hwaccel.is_none() {
             println!("sender: no supported hardware decoder found; using software this run");
             *use_hw = false;
+            // Reopen: the software path wants frame threading, and the codec
+            // was just opened for the hardware path without it.
+            decoder = open_video_decoder(&codec_params, true)?;
         }
     }
 
@@ -1100,8 +1142,11 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         set_sender_end_reason(format!("ffmpeg init failed: {err}"));
         return;
     }
-    let mut use_hw = HW_DECODE_ENABLED.load(Ordering::Relaxed)
-        && !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed);
+    let mut use_hw = match DECODER_PREF.load(Ordering::Relaxed) {
+        DECODER_PREF_SOFTWARE => false,
+        DECODER_PREF_HARDWARE => true,
+        _ => !HW_DECODE_FAILED_THIS_SESSION.load(Ordering::Relaxed),
+    };
 
     let mut gate = FpsGate::new(0);
     let ui_tx = spawn_ui_encoder(on_frame);
@@ -1180,6 +1225,11 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             // This is the line that keeps the heap flat.
             unref_packet(&mut packet);
             if let Err(error) = send_result {
+                // Frame threading makes EAGAIN possible: it means the decoder
+                // is still holding frames, not that the packet is corrupt.
+                if matches!(error, ff::Error::Other { errno } if errno == ff::util::error::EAGAIN) {
+                    continue;
+                }
                 if use_hw {
                     // A hardware decoder that starts rejecting packets will not
                     // recover, so retrying it only produces a reconnect storm:
@@ -1323,7 +1373,11 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                 // Check once, early, and only for sizes where software decode
                 // is known to be viable. Above that the GPU is worth keeping
                 // even when a frame is expensive.
-                if use_hw && !hw_checked && (width * height) <= 1920 * 1088 {
+                if use_hw
+                    && !hw_checked
+                    && (width * height) <= 1920 * 1088
+                    && DECODER_PREF.load(Ordering::Relaxed) == DECODER_PREF_AUTO
+                {
                     hw_ns += decode_ns + process_ns;
                     hw_frames += 1;
                     if hw_frames >= HW_PROBE_FRAMES {

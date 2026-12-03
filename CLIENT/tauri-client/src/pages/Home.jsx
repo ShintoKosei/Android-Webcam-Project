@@ -24,6 +24,32 @@ function parseResolution(value, prev) {
   return { width, height };
 }
 
+/**
+ * Every key the stats panel can read. Kept in one place and spread into the
+ * poll result, because the previous version copied field by field and quietly
+ * dropped whatever had been added since — which is why "encode", "frame" and
+ * the decode timings showed a dash instead of a number.
+ */
+const EMPTY_STATS = {
+  mobile_cpu_percent: null,
+  mobile_battery_temp_c: null,
+  mobile_battery_level_percent: null,
+  mobile_is_charging: null,
+  mobile_fps: null,
+  mobile_bandwidth_mbps: null,
+  mobile_frame_bytes: null,
+  mobile_capture_fps: null,
+  mobile_encode_ms: null,
+  mobile_encoder: null,
+  mobile_fps_range: null,
+  client_cpu_percent: null,
+  client_temperature_c: null,
+  client_fps: null,
+  client_rx_mbps: null,
+  client_decode_ms: null,
+  client_process_ms: null,
+};
+
 function Home() {
   const { t, language, setLanguage } = useI18n();
 
@@ -65,18 +91,10 @@ function Home() {
   const [previewActive, setPreviewActive] = useState(false);
   const [feedActive, setFeedActive] = useState(false);
   const [decoderMode, setDecoderMode] = useState("none");
-  const [stats, setStats] = useState({
-    mobile_cpu_percent: null,
-    mobile_battery_temp_c: null,
-    mobile_battery_level_percent: null,
-    mobile_is_charging: null,
-    mobile_fps: null,
-    mobile_bandwidth_mbps: null,
-    client_cpu_percent: null,
-    client_temperature_c: null,
-    client_fps: null,
-    client_rx_mbps: null,
-  });
+  // What the user asked for, as opposed to `decoderMode`, which is what the
+  // current session actually ended up using.
+  const [decoderPref, setDecoderPref] = useState("auto");
+  const [stats, setStats] = useState(EMPTY_STATS);
 
   // UI states
   const [connectButtonText, setConnectButtonText] = useState("common.connect");
@@ -224,6 +242,14 @@ function Home() {
         if (typeof savedFrameRate === "number" && savedFrameRate >= 0) {
           setFrameRate(savedFrameRate);
         }
+        const savedDecoderPref = await store.get("decoderPreference");
+        if (
+          savedDecoderPref === "hardware" ||
+          savedDecoderPref === "software" ||
+          savedDecoderPref === "auto"
+        ) {
+          setDecoderPref(savedDecoderPref);
+        }
         const savedMode = await store.get("connectionMode");
         const savedIP = await store.get("phoneIP");
         const lastWifiDevice = await store.get("lastWifiDevice");
@@ -328,6 +354,22 @@ function Home() {
         .catch((e) => console.error("Could not save frame rate setting:", e));
     }
   }, [frameRate, preferencesLoaded]);
+
+  // Decoder preference lives in Rust too: it has to be in place before the
+  // next RTSP session opens its codec, and changing it re-arms the GPU attempt.
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    invoke("set_decoder_mode", { mode: decoderPref }).catch((e) =>
+      console.error("set_decoder_mode failed:", e),
+    );
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("decoderPreference", decoderPref)
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save decoder preference:", e));
+    }
+  }, [decoderPref, preferencesLoaded]);
 
   useEffect(() => {
     let unlisten;
@@ -1219,18 +1261,7 @@ function Home() {
 
   useEffect(() => {
     if (!isConnected || !showStats) {
-      setStats({
-        mobile_cpu_percent: null,
-        mobile_battery_temp_c: null,
-        mobile_battery_level_percent: null,
-        mobile_is_charging: null,
-        mobile_fps: null,
-        mobile_bandwidth_mbps: null,
-        client_cpu_percent: null,
-        client_temperature_c: null,
-        client_fps: null,
-        client_rx_mbps: null,
-      });
+      setStats(EMPTY_STATS);
       return;
     }
 
@@ -1247,23 +1278,7 @@ function Home() {
         invoke("sender_stats").catch(() => null),
       ]);
       if (!disposed) {
-        setStats({
-          mobile_cpu_percent: phoneStats?.mobile_cpu_percent ?? null,
-          mobile_battery_temp_c: phoneStats?.mobile_battery_temp_c ?? null,
-          mobile_battery_level_percent: phoneStats?.mobile_battery_level_percent ?? null,
-          mobile_is_charging: phoneStats?.mobile_is_charging ?? null,
-          mobile_fps: phoneStats?.mobile_fps ?? null,
-          mobile_bandwidth_mbps: phoneStats?.mobile_bandwidth_mbps ?? null,
-          mobile_frame_bytes: phoneStats?.mobile_frame_bytes ?? null,
-          mobile_capture_fps: phoneStats?.mobile_capture_fps ?? null,
-          mobile_encode_ms: phoneStats?.mobile_encode_ms ?? null,
-          mobile_encoder: phoneStats?.mobile_encoder ?? null,
-          mobile_fps_range: phoneStats?.mobile_fps_range ?? null,
-          client_cpu_percent: clientStats?.client_cpu_percent ?? null,
-          client_temperature_c: clientStats?.client_temperature_c ?? null,
-          client_fps: clientStats?.client_fps ?? null,
-          client_rx_mbps: clientStats?.client_rx_mbps ?? null,
-        });
+        setStats({ ...EMPTY_STATS, ...(phoneStats || {}), ...(clientStats || {}) });
       }
       inFlight = false;
     };
@@ -1721,6 +1736,34 @@ function Home() {
                 </select>
                 <p className="text-[9px] leading-relaxed text-slate-500">
                   {t("controls.frameRateAutoHint")}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">
+                    {t("controls.decoder")}
+                  </span>
+                  <span className="text-[9px] text-brand-400 font-mono">
+                    {decoderMode === "hardware"
+                      ? t("controls.decoderHardware")
+                      : decoderMode === "software"
+                        ? t("controls.decoderSoftware")
+                        : t("common.auto")}
+                  </span>
+                </div>
+                <select
+                  value={decoderPref}
+                  onChange={(e) => setDecoderPref(e.target.value)}
+                  aria-label={t("controls.decoder")}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-300 outline-none focus:ring-1 focus:ring-brand-500"
+                >
+                  <option value="auto">{t("controls.decoderAuto")}</option>
+                  <option value="hardware">{t("controls.decoderHardware")}</option>
+                  <option value="software">{t("controls.decoderSoftware")}</option>
+                </select>
+                <p className="text-[9px] leading-relaxed text-slate-500">
+                  {t("controls.decoderHint")}
                 </p>
               </div>
 

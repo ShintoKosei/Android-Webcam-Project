@@ -66,6 +66,12 @@ export default {
     frameRate: "Frame rate",
     frameRateAutoHint:
       "Auto follows the phone. Lower values also cap the phone's capture rate, cutting heat and bandwidth.",
+    decoder: "Decoder",
+    decoderAuto: "Auto (prefer GPU)",
+    decoderHardware: "Hardware",
+    decoderSoftware: "Software",
+    decoderHint:
+      "Hardware decode hands H.264 to the GPU, but every frame has to come back to system memory for the colour conversion — at 720p that readback can cost more than decoding in software. Auto measures both and drops whichever is slower. Takes effect on the next connection.",
     focusMode: "Focus Mode",
     auto: "AUTO",
     manual: "MANUAL",
