@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 
-export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, onFrameReceived, width, height, frameHandlerRef, flipH, flipV, rotation = 0 }) {
+export default function Preview({ phoneConnected, feedActive, cameraEnabled, cameraActive, showPreview, previewExpired, audioActive = false, onFrameReceived, width, height, frameHandlerRef, flipH, flipV, rotation = 0 }) {
   const { t } = useI18n();
   const videoRef = useRef(null);
   const phoneConnectedRef = useRef(phoneConnected);
@@ -168,7 +168,9 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
         ? t("preview.vcStarted")
         : t("preview.connectPhone");
   const placeholderSubtitle = previewExpired
-    ? t("preview.pausedSub")
+    ? audioActive
+      ? t("preview.pausedAudioSub")
+      : t("preview.pausedSub")
     : phoneConnected
       ? t("preview.waitingFeed")
       : cameraActive

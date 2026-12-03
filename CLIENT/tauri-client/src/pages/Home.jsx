@@ -728,13 +728,22 @@ function Home() {
             stableForMs: cameraStateStableFor,
           });
         }
+        // Audio comes out of the same RTSP session as the picture, so an open
+        // audio output is a demand in its own right: the sender has to stay up
+        // even when nothing is watching the preview and no app has the virtual
+        // camera open. MJPEG carries no audio track, so it cannot trigger this.
+        const audioDemand = audioEnabled && config?.source === "rtsp";
         const wanted =
-          !resizePausedRef.current && !!config && isConnected && (previewActive || cameraInUse);
+          !resizePausedRef.current &&
+          !!config &&
+          isConnected &&
+          (previewActive || cameraInUse || audioDemand);
         if (lastFeedDemandRef.current !== wanted) {
           lastFeedDemandRef.current = wanted;
           logDiagnostic("phone-feed-demand", {
             wanted,
             previewActive,
+            audioEnabled,
             virtualCameraEnabled: vc,
             consumerConnected: cameraInUse,
             rawConsumerConnected: cameraConnectedRaw,
@@ -858,7 +867,7 @@ function Home() {
     syncFeedDemand();
     const timer = setInterval(syncFeedDemand, 400);
     return () => { disposed = true; clearInterval(timer); };
-  }, [isConnected, vc, previewActive]);
+  }, [isConnected, vc, previewActive, audioEnabled, config?.source]);
 
   const handleGetDevices = async () => {
     setDevicesLoading(true);
@@ -2520,6 +2529,7 @@ function Home() {
                 cameraActive={vc}
                 showPreview={previewActive}
                 previewExpired={isConnected && !previewActive}
+                audioActive={audioEnabled && streamProtocol === "rtsp"}
                 onFrameReceived={() => setStatus({ key: "status.previewActive", vars: null, state: "active" })}
                 width={camWidth}
                 height={camHeight}

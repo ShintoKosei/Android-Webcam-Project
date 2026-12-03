@@ -206,6 +206,7 @@ export default {
   preview: {
     paused: "预览已暂停",
     pausedSub: "点击“显示预览”可查看 30 秒",
+    pausedAudioSub: "音频仍在播放 · 点击“显示预览”可查看 30 秒",
     connecting: "正在连接手机",
     waitingFeed: "等待手机画面",
     vcStarted: "虚拟摄像头已启动",

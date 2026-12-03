@@ -209,6 +209,7 @@ export default {
   preview: {
     paused: "PREVIEW PAUSED",
     pausedSub: "CLICK SHOW PREVIEW FOR 30S",
+    pausedAudioSub: "AUDIO STILL PLAYING · CLICK SHOW PREVIEW FOR 30S",
     connecting: "CONNECTING TO PHONE",
     waitingFeed: "WAITING FOR PHONE FEED",
     vcStarted: "VIRTUAL CAM STARTED",
