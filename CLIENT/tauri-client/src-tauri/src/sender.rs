@@ -95,6 +95,175 @@ pub fn target_fps() -> u32 {
     TARGET_FPS.load(Ordering::Relaxed)
 }
 
+// ---------------------------------------------------------------------------
+// Low latency mode and transport selection
+// ---------------------------------------------------------------------------
+
+/// When on (the default) the RTSP demuxer gets a minimal probe, `max_delay=0`
+/// and the decoder is told not to reorder, and frames that arrive in a burst
+/// are drained to the newest one instead of being played out late. When off,
+/// every frame is kept — steadier picture, more delay.
+static LOW_LATENCY_MODE: AtomicBool = AtomicBool::new(true);
+
+/// 0 = auto (UDP unless the URL is loopback), 1 = force TCP, 2 = force UDP.
+/// UDP is the lower-latency choice on Wi-Fi; TCP is required over adb forward
+/// and is the safer choice on a lossy link.
+static RTSP_TRANSPORT_PREF: AtomicU8 = AtomicU8::new(0);
+
+static LAT_RTSP_OPEN_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static LAT_FIRST_FRAME_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static LAT_DECODE_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static LAT_CONVERT_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static LAT_INTER_FRAME_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static LAT_JITTER_MS_BITS: AtomicU32 = AtomicU32::new(0);
+static LAT_DROPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static LAT_ACTIVE_TRANSPORT: Mutex<String> = Mutex::new(String::new());
+
+#[derive(Serialize, Clone)]
+pub struct LatencyStats {
+    pub low_latency_mode: bool,
+    pub transport: String,
+    pub rtsp_open_ms: f32,
+    pub first_frame_ms: f32,
+    pub decode_ms: f32,
+    pub convert_ms: f32,
+    pub vc_handoff_ms: f32,
+    pub pipeline_ms: f32,
+    pub inter_frame_ms: f32,
+    pub jitter_ms: f32,
+    pub dropped_frames: u64,
+}
+
+#[tauri::command]
+pub fn set_low_latency_mode(enabled: bool) {
+    LOW_LATENCY_MODE.store(enabled, Ordering::Release);
+    set_vc_condvar_wakeup(enabled);
+}
+
+/// The instant-wakeup handoff only exists on the Windows virtual camera; on
+/// other platforms the frame is picked up by the capture thread's own timer.
+#[cfg(windows)]
+fn set_vc_condvar_wakeup(enabled: bool) {
+    crate::vc::set_condvar_wakeup(enabled);
+}
+#[cfg(not(windows))]
+fn set_vc_condvar_wakeup(_enabled: bool) {}
+
+#[cfg(windows)]
+fn vc_handoff_ms() -> f32 {
+    crate::vc::vc_handoff_ms()
+}
+#[cfg(not(windows))]
+fn vc_handoff_ms() -> f32 {
+    0.0
+}
+
+#[cfg(windows)]
+fn vc_dropped_overwrites() -> u64 {
+    crate::vc::vc_dropped_overwrites()
+}
+#[cfg(not(windows))]
+fn vc_dropped_overwrites() -> u64 {
+    0
+}
+
+#[tauri::command]
+pub fn set_rtsp_transport(mode: String) {
+    let code = match mode.to_ascii_lowercase().as_str() {
+        "tcp" => 1,
+        "udp" => 2,
+        _ => 0, // auto
+    };
+    RTSP_TRANSPORT_PREF.store(code, Ordering::Release);
+}
+
+#[tauri::command]
+pub fn sender_latency_stats() -> LatencyStats {
+    let decode_ms = f32::from_bits(LAT_DECODE_MS_BITS.load(Ordering::Relaxed));
+    let convert_ms = f32::from_bits(LAT_CONVERT_MS_BITS.load(Ordering::Relaxed));
+    let handoff_ms = vc_handoff_ms();
+    LatencyStats {
+        low_latency_mode: LOW_LATENCY_MODE.load(Ordering::Acquire),
+        transport: LAT_ACTIVE_TRANSPORT.lock().unwrap().clone(),
+        rtsp_open_ms: f32::from_bits(LAT_RTSP_OPEN_MS_BITS.load(Ordering::Relaxed)),
+        first_frame_ms: f32::from_bits(LAT_FIRST_FRAME_MS_BITS.load(Ordering::Relaxed)),
+        decode_ms,
+        convert_ms,
+        vc_handoff_ms: handoff_ms,
+        pipeline_ms: decode_ms + convert_ms + handoff_ms,
+        inter_frame_ms: f32::from_bits(LAT_INTER_FRAME_MS_BITS.load(Ordering::Relaxed)),
+        jitter_ms: f32::from_bits(LAT_JITTER_MS_BITS.load(Ordering::Relaxed)),
+        dropped_frames: LAT_DROPPED_FRAMES.load(Ordering::Relaxed)
+            + vc_dropped_overwrites(),
+    }
+}
+
+fn reset_latency_stats() {
+    for slot in [
+        &LAT_RTSP_OPEN_MS_BITS,
+        &LAT_FIRST_FRAME_MS_BITS,
+        &LAT_DECODE_MS_BITS,
+        &LAT_CONVERT_MS_BITS,
+        &LAT_INTER_FRAME_MS_BITS,
+        &LAT_JITTER_MS_BITS,
+    ] {
+        slot.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    }
+    LAT_DROPPED_FRAMES.store(0, Ordering::Relaxed);
+    *LAT_ACTIVE_TRANSPORT.lock().unwrap() = String::new();
+    reset_vc_latency_stats();
+}
+
+#[cfg(windows)]
+fn reset_vc_latency_stats() {
+    crate::vc::reset_vc_latency_stats();
+}
+#[cfg(not(windows))]
+fn reset_vc_latency_stats() {}
+
+/// Exponentially weighted store, so a single slow frame does not make the
+/// overlay jump around. The weight is tuned for a ~1 s window at 60 fps.
+fn ema_store(slot: &AtomicU32, sample: f32) {
+    let previous = f32::from_bits(slot.load(Ordering::Relaxed));
+    let next = if previous.is_finite() && previous > 0.0 {
+        previous * 0.94 + sample * 0.06
+    } else {
+        sample
+    };
+    slot.store(next.to_bits(), Ordering::Relaxed);
+}
+
+/// How the RTSP connection should be opened for this URL.
+#[derive(Clone, Copy)]
+struct RtspLatencyOptions {
+    transport: &'static str,
+    ffmpeg_low_latency: bool,
+    decoder_low_latency: bool,
+}
+
+impl RtspLatencyOptions {
+    fn from_globals(url: &str) -> Self {
+        let low_lat = LOW_LATENCY_MODE.load(Ordering::Acquire);
+        let is_loopback = url.contains("127.0.0.1") || url.contains("localhost");
+        let pref = RTSP_TRANSPORT_PREF.load(Ordering::Acquire);
+        let transport = if is_loopback {
+            // adb forward only supports TCP.
+            "tcp"
+        } else {
+            match pref {
+                1 => "tcp",
+                2 => "udp",
+                _ => if low_lat { "udp" } else { "tcp" },
+            }
+        };
+        Self {
+            transport,
+            ffmpeg_low_latency: low_lat,
+            decoder_low_latency: low_lat,
+        }
+    }
+}
+
 /// Drops frames so the forwarded rate stays at or below the configured cap.
 ///
 /// A plain "at least one interval since the last frame" test would quantise
@@ -738,6 +907,8 @@ pub fn start_sender(
     TIMED_FRAMES.store(0, Ordering::Relaxed);
     LATENCY_US.store(0, Ordering::Relaxed);
     LATENCY_FRAMES.store(0, Ordering::Relaxed);
+    reset_latency_stats();
+    crate::audio::clear_stats();
     STREAM_WIDTH.store(0, Ordering::Relaxed);
     STREAM_HEIGHT.store(0, Ordering::Relaxed);
     *LAST_METRICS_SAMPLE.lock().unwrap() = None;
@@ -1002,6 +1173,7 @@ fn open_video_decoder(
 fn open_rtsp_stream(
     url: &str,
     use_hw: &mut bool,
+    lat: RtspLatencyOptions,
 ) -> Result<
     (
         ff::format::context::Input,
@@ -1011,12 +1183,15 @@ fn open_rtsp_stream(
         // The stream's own time base, needed to turn packet timestamps into
         // milliseconds for the latency readout.
         ff::Rational,
+        // Audio track, when the phone is sending one: index, decoder, time base.
+        Option<(usize, ff::decoder::Audio, ff::Rational)>,
     ),
     ff::Error,
 > {
     let mut opts = ff::Dictionary::new();
 
-    opts.set("rtsp_transport", "tcp");
+    opts.set("rtsp_transport", lat.transport);
+    *LAT_ACTIVE_TRANSPORT.lock().unwrap() = lat.transport.to_string();
 
     // Bound the handshake and every later read, in microseconds, and back it
     // with AVIOInterruptCB so stop_sender() or a half-open WiFi restart never
@@ -1025,11 +1200,23 @@ fn open_rtsp_stream(
     opts.set("rw_timeout", "2000000");
     opts.set("fflags", "nobuffer");
     opts.set("flags", "low_delay");
+    if lat.ffmpeg_low_latency {
+        // The default 5 s probe would make the handshake cost seconds, and a
+        // demuxer-side delay would reintroduce the buffering we just removed.
+        opts.set("analyzeduration", "500000");
+        opts.set("probesize", "32768");
+        opts.set("max_delay", "0");
+    }
 
+    let open_started = Instant::now();
     RTSP_IO_DEADLINE_MS.store(now_ms() + 5000, Ordering::Relaxed);
     let ictx = open_rtsp_input_interruptible(url, opts);
     RTSP_IO_DEADLINE_MS.store(0, Ordering::Relaxed);
     let ictx = ictx?;
+    LAT_RTSP_OPEN_MS_BITS.store(
+        (open_started.elapsed().as_secs_f32() * 1000.0).to_bits(),
+        Ordering::Relaxed,
+    );
 
     let video_stream = ictx
         .streams()
@@ -1038,6 +1225,22 @@ fn open_rtsp_stream(
     let video_stream_index = video_stream.index();
     let time_base = video_stream.time_base();
     let codec_params = video_stream.parameters();
+
+    // Audio is optional: an older phone build sends video only, and the
+    // stream must still work in that case.
+    let audio_track = ictx.streams().best(ff::media::Type::Audio).and_then(|stream| {
+        let index = stream.index();
+        let tb = stream.time_base();
+        match ff::codec::context::Context::from_parameters(stream.parameters())
+            .and_then(|ctx| ctx.decoder().audio())
+        {
+            Ok(decoder) => Some((index, decoder, tb)),
+            Err(error) => {
+                println!("sender: audio track present but undecodable ({error}); video only");
+                None
+            }
+        }
+    });
 
     let decoder_codec =
         ff::decoder::find(codec_params.id()).ok_or(ff::Error::DecoderNotFound)?;
@@ -1068,8 +1271,25 @@ fn open_rtsp_stream(
             decoder = open_video_decoder(&codec_params, true)?;
         }
     }
+    if lat.decoder_low_latency {
+        // Only meaningful on the software path: with frame threading the
+        // decoder queues a frame per thread, and this asks it not to add a
+        // reorder buffer on top of that.
+        unsafe {
+            let ctx = decoder.as_mut_ptr();
+            (*ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST as i32;
+        }
+    }
 
-    Ok((ictx, video_stream_index, decoder, active_hwaccel, time_base))
+    Ok((
+        ictx,
+        video_stream_index,
+        decoder,
+        active_hwaccel,
+        time_base,
+        audio_track,
+    ))
 }
 
 struct SwsSlot {
@@ -1158,6 +1378,14 @@ fn unref_packet(packet: &mut ff::Packet) {
     unsafe { ffi::av_packet_unref(packet.as_mut_ptr()) };
 }
 
+fn pts_to_seconds(pts: Option<i64>, tb: ff::Rational) -> Option<f64> {
+    let p = pts?;
+    if p == ffi::AV_NOPTS_VALUE || tb.denominator() == 0 {
+        return None;
+    }
+    Some(p as f64 * tb.numerator() as f64 / tb.denominator() as f64)
+}
+
 fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
     let _guard = SenderRunGuard;
     if let Err(err) = ff::init() {
@@ -1183,11 +1411,12 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         // lease arrives. After a full camera release, it can take longer than
         // a few quick connection attempts to reopen, so keep trying until the
         // user no longer wants the feed.
-        let (mut ictx, video_stream_index, mut decoder, active_hwaccel, time_base) = loop {
+        let lat = RtspLatencyOptions::from_globals(&url);
+        let (mut ictx, video_stream_index, mut decoder, active_hwaccel, time_base, audio_track) = loop {
             if !SENDER_RUNNING.load(Ordering::Acquire) {
                 break 'reconnect;
             }
-            match open_rtsp_stream(&url, &mut use_hw) {
+            match open_rtsp_stream(&url, &mut use_hw, lat) {
                 Ok(stream) => break stream,
                 Err(error) => {
                     println!("sender: RTSP open failed; retrying: {error}");
@@ -1202,6 +1431,10 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     }
                 }
             }
+        };
+        let (audio_stream_index, mut audio_decoder, audio_time_base) = match audio_track {
+            Some((index, decoder, tb)) => (Some(index), Some(decoder), Some(tb)),
+            None => (None, None, None),
         };
         DECODER_MODE.store(
             if use_hw { DECODER_HARDWARE } else { DECODER_SOFTWARE },
@@ -1233,6 +1466,25 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
         // machines. Resets on every reconnect, which is what we want: the two
         // ends of the gap must come from the same session.
         let mut latest_pts: Option<i64> = None;
+
+        // Telemetry timers, reset per connection so a reconnect does not show
+        // the previous session's numbers.
+        let connect_started = Instant::now();
+        let mut first_frame_seen = false;
+        let mut last_frame_at: Option<Instant> = None;
+        let mut last_interval_ms: Option<f32> = None;
+
+        // --- audio playback state -------------------------------------------
+        // Rebuilt when the user picks another output device: `generation` is
+        // bumped by audio.rs whenever that happens.
+        let mut audio_player: Option<crate::audio::AudioPlayer> = None;
+        let mut swr_ctx: Option<ff::software::resampling::Context> = None;
+        let mut swr_in_spec: Option<(ff::format::Sample, ff::ChannelLayout, u32)> = None;
+        let mut last_audio_open_fail: Option<Instant> = None;
+        let mut pcm_scratch: Vec<f32> = Vec::new();
+        // Newest decoded video timestamp plus when it arrived, so an audio
+        // packet can be compared against "where video is right now".
+        let mut latest_video_pts: Option<(f64, Instant)> = None;
         while SENDER_RUNNING.load(Ordering::Relaxed) {
             RTSP_IO_DEADLINE_MS.store(now_ms() + 4000, Ordering::Relaxed);
             let read_res = packet.read(&mut ictx);
@@ -1242,6 +1494,123 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
             }
             if !SENDER_RUNNING.load(Ordering::Relaxed) {
                 break 'reconnect;
+            }
+            if Some(packet.stream()) == audio_stream_index {
+                // Audio is optional and never fatal: if the output device will
+                // not open, the video simply runs silently.
+                if crate::audio::is_audio_enabled() {
+                    if audio_player
+                        .as_ref()
+                        .is_some_and(|p| p.generation() != crate::audio::device_generation())
+                    {
+                        // The user picked another output device mid-stream.
+                        audio_player = None;
+                        swr_ctx = None;
+                        swr_in_spec = None;
+                        last_audio_open_fail = None;
+                    }
+                    if audio_player.is_none() {
+                        let retry_ok = last_audio_open_fail
+                            .map_or(true, |at| at.elapsed() >= Duration::from_secs(2));
+                        if retry_ok {
+                            match crate::audio::AudioPlayer::open() {
+                                Ok(player) => {
+                                    audio_player = Some(player);
+                                    last_audio_open_fail = None;
+                                }
+                                Err(err) => {
+                                    eprintln!("sender: audio output open failed: {err}");
+                                    last_audio_open_fail = Some(Instant::now());
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(adec), Some(player), Some(a_tb)) = (
+                        audio_decoder.as_mut(),
+                        audio_player.as_mut(),
+                        audio_time_base,
+                    ) {
+                        if adec.send_packet(&packet).is_ok() {
+                            let mut decoded_audio = ff::util::frame::Audio::empty();
+                            while adec.receive_frame(&mut decoded_audio).is_ok() {
+                                let in_fmt = decoded_audio.format();
+                                let in_rate = decoded_audio.rate();
+                                let in_layout = if decoded_audio.channel_layout().is_empty() {
+                                    ff::ChannelLayout::default(decoded_audio.channels() as i32)
+                                } else {
+                                    decoded_audio.channel_layout()
+                                };
+                                let spec = (in_fmt, in_layout, in_rate);
+
+                                if swr_ctx.is_none() || swr_in_spec != Some(spec) {
+                                    let out_layout =
+                                        ff::ChannelLayout::default(player.channels() as i32);
+                                    match ff::software::resampling::Context::get(
+                                        in_fmt,
+                                        in_layout,
+                                        in_rate,
+                                        ff::format::Sample::F32(
+                                            ff::format::sample::Type::Packed,
+                                        ),
+                                        out_layout,
+                                        player.sample_rate(),
+                                    ) {
+                                        Ok(ctx) => {
+                                            swr_ctx = Some(ctx);
+                                            swr_in_spec = Some(spec);
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "sender: failed to build resampler: {err}"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                let mut resampled = ff::util::frame::Audio::empty();
+                                if swr_ctx
+                                    .as_mut()
+                                    .unwrap()
+                                    .run(&decoded_audio, &mut resampled)
+                                    .is_ok()
+                                {
+                                    let sample_count = resampled.samples() * player.channels();
+                                    let byte_len = sample_count * std::mem::size_of::<f32>();
+                                    let raw = resampled.data(0);
+                                    if raw.len() >= byte_len {
+                                        pcm_scratch.clear();
+                                        pcm_scratch.reserve(sample_count);
+                                        for chunk in raw[..byte_len].chunks_exact(4) {
+                                            pcm_scratch.push(f32::from_ne_bytes([
+                                                chunk[0], chunk[1], chunk[2], chunk[3],
+                                            ]));
+                                        }
+                                        // Where video is at this instant: the last
+                                        // video frame's timestamp plus however long
+                                        // ago it was decoded.
+                                        let av_delta_ms = match (
+                                            pts_to_seconds(
+                                                decoded_audio.pts().or_else(|| packet.pts()),
+                                                a_tb,
+                                            ),
+                                            latest_video_pts,
+                                        ) {
+                                            (Some(a_sec), Some((v_sec, v_at))) => {
+                                                let est_v = v_sec + v_at.elapsed().as_secs_f64();
+                                                Some(((a_sec - est_v) * 1000.0) as f32)
+                                            }
+                                            _ => None,
+                                        };
+                                        player.push_samples(&pcm_scratch, av_delta_ms);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                unref_packet(&mut packet);
+                continue;
             }
             if packet.stream() != video_stream_index {
                 unref_packet(&mut packet);
@@ -1411,6 +1780,36 @@ fn run_rtsp(on_frame: Channel<InvokeResponseBody>, url: String) {
                     LATENCY_US.fetch_add(backlog_us + (decode_ns + process_ns) / 1000, Ordering::Relaxed);
                     LATENCY_FRAMES.fetch_add(1, Ordering::Relaxed);
                 }
+
+                // --- telemetry for the latency overlay ----------------------
+                if let Some(secs) = pts_to_seconds(decoded_frame.pts(), time_base) {
+                    latest_video_pts = Some((secs, Instant::now()));
+                }
+                if !first_frame_seen {
+                    first_frame_seen = true;
+                    LAT_FIRST_FRAME_MS_BITS.store(
+                        (connect_started.elapsed().as_secs_f32() * 1000.0).to_bits(),
+                        Ordering::Relaxed,
+                    );
+                }
+                ema_store(&LAT_DECODE_MS_BITS, decode_ns as f32 / 1e6);
+                ema_store(&LAT_CONVERT_MS_BITS, process_ns as f32 / 1e6);
+                let now_at = Instant::now();
+                if let Some(previous) = last_frame_at {
+                    let interval_ms = now_at.duration_since(previous).as_secs_f32() * 1000.0;
+                    ema_store(&LAT_INTER_FRAME_MS_BITS, interval_ms);
+                    if let Some(previous_interval) = last_interval_ms {
+                        // Jitter as the change between consecutive intervals:
+                        // a steady 60 fps stream reads near zero even if the
+                        // absolute interval is 16.7 ms.
+                        ema_store(
+                            &LAT_JITTER_MS_BITS,
+                            (interval_ms - previous_interval).abs(),
+                        );
+                    }
+                    last_interval_ms = Some(interval_ms);
+                }
+                last_frame_at = Some(now_at);
 
                 // Hardware decode is not automatically the faster path. The
                 // frame has to come back to system memory before swscale can

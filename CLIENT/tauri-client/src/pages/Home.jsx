@@ -64,6 +64,21 @@ function Home() {
   const [flipV, setFlipV] = useState(false);
   const [showStats, setShowStats] = useState(true);
 
+  // Audio output settings (WASAPI via cpal, RTSP mode only)
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [audioDevices, setAudioDevices] = useState([]);
+  const [audioDevice, setAudioDevice] = useState("");
+  const [audioVolume, setAudioVolume] = useState(1.0);
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [audioDelayMs, setAudioDelayMs] = useState(0);
+  const [audioStats, setAudioStats] = useState(null);
+
+  // Latency & transport settings (Low Latency Mode defaults ON)
+  const [lowLatencyMode, setLowLatencyMode] = useState(true);
+  const [rtspTransport, setRtspTransport] = useState("auto");
+  const [showLatencyOverlay, setShowLatencyOverlay] = useState(false);
+  const [latencyStats, setLatencyStats] = useState(null);
+
   const [streamProtocol, setStreamProtocol] = useState("mjpeg");
   const [httpPort, setHttpPort] = useState("8080");
   const [rtspPort, setRtspPort] = useState("8554");
@@ -230,6 +245,26 @@ function Home() {
         }
         const savedShowStats = await store.get("showStats");
         if (typeof savedShowStats === "boolean") setShowStats(savedShowStats);
+        const savedAudio = await store.get("audio");
+        if (savedAudio && typeof savedAudio === "object") {
+          if (typeof savedAudio.enabled === "boolean") setAudioEnabled(savedAudio.enabled);
+          if (typeof savedAudio.device === "string") setAudioDevice(savedAudio.device);
+          if (typeof savedAudio.volume === "number" && Number.isFinite(savedAudio.volume)) {
+            setAudioVolume(savedAudio.volume);
+          }
+          if (typeof savedAudio.muted === "boolean") setAudioMuted(savedAudio.muted);
+          if (typeof savedAudio.delayMs === "number" && Number.isFinite(savedAudio.delayMs)) {
+            setAudioDelayMs(Math.round(savedAudio.delayMs));
+          }
+        }
+        const savedLowLatency = await store.get("lowLatencyMode");
+        if (typeof savedLowLatency === "boolean") setLowLatencyMode(savedLowLatency);
+        const savedTransport = await store.get("rtspTransport");
+        if (savedTransport === "auto" || savedTransport === "tcp" || savedTransport === "udp") {
+          setRtspTransport(savedTransport);
+        }
+        const savedOverlay = await store.get("showLatencyOverlay");
+        if (typeof savedOverlay === "boolean") setShowLatencyOverlay(savedOverlay);
         const savedOrientation = await store.get("orientation");
         if (
           savedOrientation === "portrait" ||
@@ -318,6 +353,98 @@ function Home() {
         .catch((e) => console.error("Could not save stats visibility setting:", e));
     }
   }, [showStats, preferencesLoaded]);
+
+  const refreshAudioDevices = async () => {
+    try {
+      const list = await invoke("list_audio_devices");
+      setAudioDevices(Array.isArray(list) ? list : []);
+    } catch (error) {
+      console.error("Failed to list audio devices:", error);
+    }
+  };
+
+  useEffect(() => {
+    refreshAudioDevices();
+  }, []);
+
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    invoke("set_audio_enabled", { enabled: audioEnabled }).catch((e) =>
+      console.error("set_audio_enabled failed:", e),
+    );
+    invoke("set_audio_device", { deviceName: audioDevice || null }).catch((e) =>
+      console.error("set_audio_device failed:", e),
+    );
+    invoke("set_audio_volume", { volume: audioVolume }).catch((e) =>
+      console.error("set_audio_volume failed:", e),
+    );
+    invoke("set_audio_muted", { muted: audioMuted }).catch((e) =>
+      console.error("set_audio_muted failed:", e),
+    );
+    invoke("set_audio_delay_ms", { delayMs: audioDelayMs }).catch((e) =>
+      console.error("set_audio_delay_ms failed:", e),
+    );
+    const store = settingsStore.current;
+    if (store) {
+      store
+        .set("audio", {
+          enabled: audioEnabled,
+          device: audioDevice,
+          volume: audioVolume,
+          muted: audioMuted,
+          delayMs: audioDelayMs,
+        })
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save audio settings:", e));
+    }
+  }, [audioEnabled, audioDevice, audioVolume, audioMuted, audioDelayMs, preferencesLoaded]);
+
+  // The microphone belongs to the phone, so the toggle has to reach it too.
+  // Without this the desktop switch would only control local playback while the
+  // phone kept capturing (or stayed silent) on its own.
+  const audioMirrorRef = useRef(null);
+  useEffect(() => {
+    if (!isConnected || streamProtocol !== "rtsp") {
+      audioMirrorRef.current = null;
+      return;
+    }
+    const next = { enabled: !!audioEnabled, muted: !!audioMuted };
+    const previous = audioMirrorRef.current;
+    if (previous && previous.enabled === next.enabled && previous.muted === next.muted) {
+      return;
+    }
+    const base = activityBaseRef.current || serverURL;
+    audioMirrorRef.current = next;
+    fetchUrl(`${base}/audio`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(next),
+      timeoutMs: 2000,
+    }).catch(() => {
+      // Phone unreachable or an older build without /audio: retry next change.
+      audioMirrorRef.current = null;
+    });
+  }, [isConnected, streamProtocol, audioEnabled, audioMuted, serverURL]);
+
+  useEffect(() => {
+    if (!preferencesLoaded) return;
+    invoke("set_low_latency_mode", { enabled: lowLatencyMode }).catch((e) =>
+      console.error("set_low_latency_mode failed:", e),
+    );
+    invoke("set_rtsp_transport", { mode: rtspTransport }).catch((e) =>
+      console.error("set_rtsp_transport failed:", e),
+    );
+    const store = settingsStore.current;
+    if (store) {
+      Promise.all([
+        store.set("lowLatencyMode", lowLatencyMode),
+        store.set("rtspTransport", rtspTransport),
+        store.set("showLatencyOverlay", showLatencyOverlay),
+      ])
+        .then(() => store.save())
+        .catch((e) => console.error("Could not save latency settings:", e));
+    }
+  }, [lowLatencyMode, rtspTransport, showLatencyOverlay, preferencesLoaded]);
 
   useEffect(() => {
     if (!preferencesLoaded) return;
@@ -1037,6 +1164,11 @@ function Home() {
     if (!base || !clientId) return;
     try {
       const response = await fetchUrl(`${base}/activity?client_id=${encodeURIComponent(clientId)}`, { timeoutMs: 2000 });
+      if (response.status === 404) {
+        // Older AWA builds do not implement /activity; allow the stream to connect directly.
+        activityLeaseActiveRef.current = true;
+        return;
+      }
       if (!response.ok) throw new Error(`Activity endpoint returned HTTP ${response.status}`);
       activityLeaseActiveRef.current = true;
     } catch (error) {
@@ -1274,7 +1406,11 @@ function Home() {
   };
 
   useEffect(() => {
-    if (!isConnected || !showStats) {
+    // The latency overlay polls the same endpoint, so keep the loop alive when
+    // either panel is open.
+    if (!isConnected || (!showStats && !showLatencyOverlay)) {
+      setLatencyStats(null);
+      setAudioStats(null);
       setStats(EMPTY_STATS);
       return;
     }
@@ -1285,13 +1421,20 @@ function Home() {
       if (disposed || inFlight) return;
       inFlight = true;
       const base = activityBaseRef.current || serverURL;
-      const [phoneStats, clientStats] = await Promise.all([
+      const [phoneStats, clientStats, aStats, lStats] = await Promise.all([
         fetchUrl(`${base}/stats`, { timeoutMs: 1500 })
           .then((response) => response.ok ? response.json() : null)
           .catch(() => null),
         invoke("sender_stats").catch(() => null),
+        invoke("audio_stats").catch(() => null),
+        invoke("sender_latency_stats").catch(() => null),
       ]);
       if (!disposed) {
+        setAudioStats(aStats);
+        setLatencyStats(lStats);
+        // Spread the whole response: the phone only sends the newer fields from
+        // a matching app build, and copying fields by name silently drops any
+        // it added since this list was written.
         setStats({ ...EMPTY_STATS, ...(phoneStats || {}), ...(clientStats || {}) });
       }
       inFlight = false;
@@ -1303,7 +1446,7 @@ function Home() {
       disposed = true;
       clearInterval(timer);
     };
-  }, [isConnected, serverURL, showStats]);
+  }, [isConnected, serverURL, showStats, showLatencyOverlay]);
 
   const formatStat = (value, unit, digits = 1) =>
     value == null || !Number.isFinite(Number(value))
@@ -2055,8 +2198,143 @@ function Home() {
                   : camStatus?.error || t("tools.vcamStarting")}
               </p>
             )}
+          </div>
 
 
+          <div className="space-y-3 pt-2 border-t border-slate-800">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                {t("audio.title")}
+              </label>
+              <button
+                type="button"
+                onClick={() => setAudioEnabled((v) => !v)}
+                aria-pressed={audioEnabled}
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-colors cursor-pointer ${audioEnabled ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-800/70 text-slate-400"}`}
+              >
+                {audioEnabled ? t("audio.on") : t("audio.off")}
+              </button>
+            </div>
+            {streamProtocol === "mjpeg" && isConnected && (
+              <p className="text-[11px] text-amber-300/90">
+                {t("audio.mjpegNotice")}
+              </p>
+            )}
+            <div className={`space-y-2.5 ${audioEnabled ? "" : "opacity-50"}`}>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] text-slate-400 font-bold uppercase">{t("audio.device")}</span>
+                  <button
+                    type="button"
+                    onClick={refreshAudioDevices}
+                    className="text-[10px] text-brand-400 hover:text-brand-300 cursor-pointer"
+                  >
+                    {t("audio.refresh")}
+                  </button>
+                </div>
+                <select
+                  id="audioOutputDevice"
+                  value={audioDevice}
+                  onChange={(e) => setAudioDevice(e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-200 outline-none focus:ring-1 focus:ring-brand-500"
+                >
+                  <option value="">{t("audio.systemDefault")}</option>
+                  {audioDevices.map((dev) => (
+                    <option key={dev.name} value={dev.name}>
+                      {dev.name}{dev.is_default ? " (Default)" : ""}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10px] leading-relaxed text-slate-500">{t("audio.deviceHint")}</p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAudioMuted((m) => !m)}
+                  aria-pressed={audioMuted}
+                  className={`shrink-0 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${audioMuted ? "border-red-500/60 bg-red-500/15 text-red-300" : "border-slate-700 bg-slate-800/70 text-slate-300"}`}
+                >
+                  {audioMuted ? t("audio.unmute") : t("audio.mute")}
+                </button>
+                <div className="flex-1 space-y-0.5">
+                  <div className="flex justify-between text-[10px] text-slate-400">
+                    <span>{t("audio.volume")}</span>
+                    <span className="font-mono text-brand-400">{Math.round(audioVolume * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="2"
+                    step="0.05"
+                    value={audioVolume}
+                    onChange={(e) => setAudioVolume(Number(e.target.value))}
+                    className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500"
+                    aria-label={t("audio.volumeAria")}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-0.5">
+                <div className="flex justify-between text-[10px] text-slate-400">
+                  <span>{t("audio.syncOffset")}</span>
+                  <span className="font-mono text-brand-400">
+                    {audioDelayMs > 0 ? `+${audioDelayMs}` : audioDelayMs} ms
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="-500"
+                  max="500"
+                  step="10"
+                  value={audioDelayMs}
+                  onChange={(e) => setAudioDelayMs(Number(e.target.value))}
+                  className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-brand-500"
+                  aria-label={t("audio.delayAria")}
+                />
+                <div className="flex justify-between text-[8px] text-slate-400 uppercase">
+                  <span>-500ms</span>
+                  <span>0ms</span>
+                  <span>+500ms</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-2 border-t border-slate-800">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                {t("latencyPanel.title")}
+              </label>
+              <button
+                type="button"
+                onClick={() => setLowLatencyMode((v) => !v)}
+                aria-pressed={lowLatencyMode}
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-colors cursor-pointer ${lowLatencyMode ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300" : "border-slate-700 bg-slate-800/70 text-slate-400"}`}
+              >
+                {lowLatencyMode ? t("latencyPanel.on") : t("latencyPanel.off")}
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] text-slate-400 font-bold uppercase">{t("latencyPanel.transport")}</span>
+              <select
+                value={rtspTransport}
+                onChange={(e) => setRtspTransport(e.target.value)}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200 outline-none focus:ring-1 focus:ring-brand-500"
+              >
+                <option value="auto">{t("latencyPanel.transportAuto")}</option>
+                <option value="udp">{t("latencyPanel.transportUdp")}</option>
+                <option value="tcp">{t("latencyPanel.transportTcp")}</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowLatencyOverlay((v) => !v)}
+              aria-pressed={showLatencyOverlay}
+              className={`w-full border ${showLatencyOverlay ? "border-cyan-500/60 bg-cyan-500/10 text-cyan-200" : "border-slate-700 text-slate-300"} py-1.5 rounded-lg text-xs transition-all cursor-pointer`}
+            >
+              {showLatencyOverlay ? t("latencyPanel.hideOverlay") : t("latencyPanel.showOverlay")}
+            </button>
           </div>
 
           </div>
@@ -2151,6 +2429,14 @@ function Home() {
                   <p className="break-words text-[10px] leading-tight text-sky-400/70">
                     {String(stats.mobile_fps_range)}
                   </p>
+                )}
+                {audioStats?.active && (
+                  <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 rounded-lg border border-slate-800/70 bg-slate-900/50 px-2.5 py-1.5 text-[10px] text-slate-300">
+                    <span>{t("stats.audioBuffer")}: <strong className="text-emerald-300">{formatStat(audioStats.buffer_ms, " ms", 0)}</strong> / {formatStat(audioStats.target_ms, " ms", 0)}</span>
+                    <span>{t("stats.avSync")}: <strong>{formatStat(audioStats.av_sync_ms, " ms", 0)}</strong></span>
+                    <span>{t("stats.drift")}: <strong>{formatStat(audioStats.drift_ppm, " ppm", 0)}</strong></span>
+                    <span>{t("stats.underruns")}: <strong>{audioStats.underruns}</strong></span>
+                  </div>
                 )}
               </div>
             )}
@@ -2250,6 +2536,19 @@ function Home() {
               >
                 {previewActive ? t("preview.showing") : t("preview.show")}
               </button>
+            )}
+            {isConnected && showLatencyOverlay && latencyStats && (
+              <div className="absolute top-5 left-5 z-10 rounded-xl border border-cyan-500/40 bg-slate-950/85 px-3.5 py-2.5 font-mono text-[11px] text-slate-200 shadow-lg backdrop-blur-sm space-y-0.5 pointer-events-none">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                  {t("latencyPanel.overlayTitle")} · {latencyStats.transport?.toUpperCase() || "RTSP"} {latencyStats.low_latency_mode ? `(${t("latencyPanel.lowLat")})` : `(${t("latencyPanel.quality")})`}
+                </div>
+                <div>{t("latencyPanel.pipeline")}: <span className="text-emerald-300 font-bold">{formatStat(latencyStats.pipeline_ms, " ms")}</span> (dec {formatStat(latencyStats.decode_ms, " ms")} + conv {formatStat(latencyStats.convert_ms, " ms")} + vc {formatStat(latencyStats.vc_handoff_ms, " ms")})</div>
+                <div>{t("latencyPanel.open")}: {formatStat(latencyStats.rtsp_open_ms, " ms", 0)} / {formatStat(latencyStats.first_frame_ms, " ms", 0)}</div>
+                <div>{t("latencyPanel.frameDelta")}: {formatStat(latencyStats.inter_frame_ms, " ms")} / {formatStat(latencyStats.jitter_ms, " ms")} / {latencyStats.dropped_frames}</div>
+                {audioStats?.active && (
+                  <div>{t("latencyPanel.audio")}: buf {formatStat(audioStats.buffer_ms, " ms", 0)} / {formatStat(audioStats.target_ms, " ms", 0)} · A/V {formatStat(audioStats.av_sync_ms, " ms", 0)} · drift {formatStat(audioStats.drift_ppm, " ppm", 0)} · ur {audioStats.underruns}</div>
+                )}
+              </div>
             )}
           </div>
 

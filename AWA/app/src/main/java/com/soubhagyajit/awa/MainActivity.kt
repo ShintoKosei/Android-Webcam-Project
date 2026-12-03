@@ -151,6 +151,11 @@ fun CameraScreen(camView: CameraViewModel = viewModel()) {
 fun requiredPermissions(): Array<String> = buildList {
     add(Manifest.permission.CAMERA)
     add(Manifest.permission.RECORD_AUDIO)
+    // The streaming foreground service posts a notification with a Stop action;
+    // without this it still runs, but the notification is hidden.
+    if (Build.VERSION.SDK_INT >= 33) {
+        add(Manifest.permission.POST_NOTIFICATIONS)
+    }
     if (Build.VERSION.SDK_INT >= 37) {
         add(Manifest.permission.ACCESS_LOCAL_NETWORK)
     }

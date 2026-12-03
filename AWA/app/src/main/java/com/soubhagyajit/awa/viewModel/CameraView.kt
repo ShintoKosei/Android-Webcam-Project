@@ -1,8 +1,10 @@
 package com.soubhagyajit.awa.viewModel
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -47,12 +49,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.video.Camera2ApiManager
+import com.pedro.encoder.utils.CodecUtil
 import com.pedro.library.view.OpenGlView
 import com.pedro.rtspserver.RtspServerCamera2
 import com.pedro.rtspserver.server.ClientListener
 import com.pedro.rtspserver.server.ServerClient
+import com.soubhagyajit.awa.audio.AudioFocusController
 import com.soubhagyajit.awa.server.AwaDiscovery
 import com.soubhagyajit.awa.server.VideoStreamServer
+import com.soubhagyajit.awa.service.StreamForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
@@ -213,13 +218,28 @@ class CameraViewModel : ViewModel() {
     private var hidePreviewRunnable: Runnable? = null
     private val previewPeekDurationMs = 50000L
 
-    private val _streamMode = mutableStateOf(StreamMode.MJPEG)
+    private val _streamMode = mutableStateOf(StreamMode.H264_RTSP)
     val streamMode: State<StreamMode> = _streamMode
 
     private val _wirelessDiscoveryEnabled = mutableStateOf(true)
     val wirelessDiscoveryEnabled: State<Boolean> = _wirelessDiscoveryEnabled
     private val _statisticsEnabled = mutableStateOf(true)
     val statisticsEnabled: State<Boolean> = _statisticsEnabled
+    private val _lowLatencyMode = mutableStateOf(true)
+    val lowLatencyMode: State<Boolean> = _lowLatencyMode
+    private val _backgroundStreamingEnabled = mutableStateOf(true)
+    val backgroundStreamingEnabled: State<Boolean> = _backgroundStreamingEnabled
+
+    private val _audioEnabled = mutableStateOf(false)
+    val audioEnabled: State<Boolean> = _audioEnabled
+    private val _audioMuted = mutableStateOf(false)
+    val audioMuted: State<Boolean> = _audioMuted
+    private val _hasAudioPermission = mutableStateOf(false)
+    val hasAudioPermission: State<Boolean> = _hasAudioPermission
+    private val _audioInterrupted = mutableStateOf(false)
+    val audioInterrupted: State<Boolean> = _audioInterrupted
+    private var audioFocusController: AudioFocusController? = null
+    private var rtspAudioPrepared = false
 
     // Galaxy J6 (SM-J600*) delivers 1080p squeezed from the 4:3 sensor, so start with 16:9 / 4:3.
     // Adjustable at runtime from the settings panel.
@@ -238,8 +258,9 @@ class CameraViewModel : ViewModel() {
 
     private var openGlView: OpenGlView? = null
     private val rtspPort = 8554
-    private val rtspUrl = "rtsp://192.168.31.30:8554/awa"
     private val rtspBitrate = 16_000_000 // 16 Mbps default
+    private val rtspAudioBitrate = 128_000 // 128 kbps AAC-LC
+    private val rtspAudioSampleRate = 48_000 // 48 kHz mono
 
     /** Resolutions offered for the current camera and stream mode (kept up to date by refreshResolutions). */
     private fun resolutionsForCurrentMode(): List<StreamResolution> = _settings.value.supportedResolutions
@@ -568,12 +589,138 @@ class CameraViewModel : ViewModel() {
             }
         }
 
+        VideoStreamServer.audioProvider = {
+            VideoStreamServer.AudioStateResponse(
+                enabled = _audioEnabled.value && _hasAudioPermission.value,
+                muted = _audioMuted.value,
+                permission_granted = _hasAudioPermission.value,
+                supported_in_mode = _streamMode.value == StreamMode.H264_RTSP
+            )
+        }
+
+        VideoStreamServer.onAudioUpdated = { update ->
+            val wantsEnable = update.enabled == true
+            if (wantsEnable && !hasRecordAudioPermission()) {
+                "RECORD_AUDIO permission has not been granted on the phone."
+            } else {
+                viewModelScope.launch(Dispatchers.Main) {
+                    update.enabled?.let { setAudioEnabled(it) }
+                    update.muted?.let { setAudioMuted(it) }
+                }
+                null
+            }
+        }
+
         VideoStreamServer.start(8080)
         val preferences = context.applicationContext.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+        val savedMode = preferences.getString("stream_mode", StreamMode.H264_RTSP.name)
+        _streamMode.value = runCatching { StreamMode.valueOf(savedMode ?: StreamMode.H264_RTSP.name) }
+            .getOrDefault(StreamMode.H264_RTSP)
         _wirelessDiscoveryEnabled.value = preferences.getBoolean("wireless_discovery_enabled", true)
         _statisticsEnabled.value = preferences.getBoolean("statistics_enabled", true)
+        _lowLatencyMode.value = preferences.getBoolean("low_latency_mode", true)
+        _backgroundStreamingEnabled.value = preferences.getBoolean("background_streaming_enabled", true)
+        val micGranted = hasRecordAudioPermission()
+        _hasAudioPermission.value = micGranted
+        // Microphone audio starts OFF. The desktop client mirrors its own audio
+        // toggle onto POST /audio, so the user opts in from the same switch they
+        // use to listen — a phone that starts capturing the moment a stream
+        // opens is not something to leave implicit.
+        _audioEnabled.value = preferences.getBoolean("audio_enabled", false) && micGranted
+        _audioMuted.value = preferences.getBoolean("audio_muted", false)
+        refreshResolutions()
+        StreamForegroundService.onStopRequested = {
+            mainHandler.post {
+                if (_isServerRunning.value) toggleServer()
+            }
+        }
         if (_wirelessDiscoveryEnabled.value) {
             AwaDiscovery.register(context.applicationContext, 8080, _streamMode.value.name)
+        }
+        if (_isServerRunning.value && _streamMode.value == StreamMode.H264_RTSP) {
+            startRtspWakeListener()
+            if (_backgroundStreamingEnabled.value) {
+                StreamForegroundService.start(
+                    context.applicationContext,
+                    withMicrophone = shouldStreamAudio(),
+                    isStreaming = false
+                )
+            }
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        val ctx = appContext ?: return false
+        return ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /** Called by UI after runtime permission result or resume. */
+    fun refreshAudioPermission(enableIfGranted: Boolean = false) {
+        val granted = hasRecordAudioPermission()
+        _hasAudioPermission.value = granted
+        val prefs = appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+        if (!granted) {
+            if (_audioEnabled.value) {
+                _audioEnabled.value = false
+                if (_streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+                    restartRtspCamera("audio permission revoked")
+                }
+            }
+            return
+        }
+        // Granting the permission no longer turns audio on by itself: the
+        // desktop's audio switch is the control surface, and it sends the
+        // explicit enable below.
+        if (enableIfGranted) {
+            setAudioEnabled(true)
+        }
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        val prefs = appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+        if (enabled && !hasRecordAudioPermission()) {
+            _hasAudioPermission.value = false
+            _audioEnabled.value = false
+            return
+        }
+        val changed = _audioEnabled.value != enabled
+        _audioEnabled.value = enabled
+        prefs?.edit()?.putBoolean("audio_enabled", enabled)?.apply()
+        if (changed && _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+            // Restart RTSP so the SDP adds/removes the AAC track cleanly.
+            restartRtspCamera("audio enabled=$enabled")
+        }
+    }
+
+    fun setAudioMuted(muted: Boolean) {
+        _audioMuted.value = muted
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("audio_muted", muted)?.apply()
+        applyAudioMuteState()
+    }
+
+    fun toggleAudioMuted() {
+        setAudioMuted(!_audioMuted.value)
+    }
+
+    private fun shouldStreamAudio(): Boolean =
+        _audioEnabled.value && hasRecordAudioPermission()
+
+    private fun applyAudioMuteState() {
+        val cam = rtspCamera ?: return
+        if (!rtspAudioPrepared) return
+        val shouldMute = _audioMuted.value || _audioInterrupted.value
+        runCatching {
+            if (shouldMute) {
+                cam.disableAudio()
+            } else {
+                cam.enableAudio()
+            }
+        }.onFailure {
+            Log.w("AWA", "Failed to apply RTSP audio mute=$shouldMute", it)
         }
     }
 
@@ -594,15 +741,58 @@ class CameraViewModel : ViewModel() {
             ?.edit()?.putBoolean("statistics_enabled", enabled)?.apply()
     }
 
+    fun setLowLatencyMode(enabled: Boolean) {
+        val changed = _lowLatencyMode.value != enabled
+        _lowLatencyMode.value = enabled
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("low_latency_mode", enabled)?.apply()
+        if (changed && _streamMode.value == StreamMode.H264_RTSP && rtspCamera != null) {
+            restartRtspCamera("low_latency_mode=$enabled")
+        }
+    }
+
+    fun setBackgroundStreamingEnabled(enabled: Boolean) {
+        _backgroundStreamingEnabled.value = enabled
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("background_streaming_enabled", enabled)?.apply()
+        val ctx = appContext ?: return
+        if (enabled && _isServerRunning.value) {
+            StreamForegroundService.start(
+                ctx,
+                withMicrophone = shouldStreamAudio(),
+                isStreaming = rtspCamera != null || mjpegCamera != null
+            )
+        } else if (!enabled && rtspCamera == null && mjpegCamera == null) {
+            StreamForegroundService.stop(ctx)
+        }
+    }
+
+    /** Capped low-latency bitrate by resolution to avoid Wi-Fi bufferbloat. */
+    private fun lowLatencyBitrateFor(size: Size): Int {
+        val pixels = size.width * size.height
+        return when {
+            pixels >= 3840 * 2160 -> 10_000_000
+            pixels >= 1920 * 1080 -> 6_000_000
+            pixels >= 1280 * 720 -> 4_000_000
+            else -> 2_500_000
+        }
+    }
+
     // --- Unified start/stop ---
     fun toggleServer() {
         if (_isServerRunning.value) {
             _isServerRunning.value = false
             stopActiveStream()
+            appContext?.let { StreamForegroundService.stop(it) }
         } else {
             _isServerRunning.value = true
             if (_streamMode.value == StreamMode.H264_RTSP) {
                 startRtspWakeListener()
+                if (_backgroundStreamingEnabled.value) {
+                    appContext?.let {
+                        StreamForegroundService.start(it, withMicrophone = shouldStreamAudio(), isStreaming = false)
+                    }
+                }
             } else if (hasActiveClient) {
                 startActiveStream()
             }
@@ -615,6 +805,8 @@ class CameraViewModel : ViewModel() {
 
         if (wasRunning) stopActiveStream()
         _streamMode.value = mode
+        appContext?.getSharedPreferences("awa_settings", Context.MODE_PRIVATE)
+            ?.edit()?.putString("stream_mode", mode.name)?.apply()
         refreshResolutions()
         if (_wirelessDiscoveryEnabled.value) {
             AwaDiscovery.unregister()
@@ -799,18 +991,71 @@ class CameraViewModel : ViewModel() {
             }
         })
 
-        // 0 means "camera default"; RootEncoder needs an explicit rate.
+        val lowLat = _lowLatencyMode.value
+        // 0 means "camera default"; RootEncoder needs an explicit rate. Keep the
+        // user's choice here — the low-latency path used to hard-code 30 fps,
+        // which silently capped every 60 fps stream at half the rate.
         val rtspFps = s.targetFps.takeIf { it > 0 } ?: 30
+        val targetBitrate = if (lowLat) lowLatencyBitrateFor(s.resolution.size) else rtspBitrate
+        val iFrameInterval = if (lowLat) 1 else 2
         val videoOk = try {
-            camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, rtspFps, rtspBitrate, 0)
+            if (lowLat) {
+                // Force hardware H.264 encoder, 1s GOP, and capped bitrate to avoid
+                // Wi-Fi/TCP bufferbloat. Note: avoid raw AVCProfileBaseline (profile 66
+                // without constrained flag), which Windows D3D11VA hardware decoders reject.
+                camera.forceCodecType(
+                    CodecUtil.CodecType.HARDWARE,
+                    CodecUtil.CodecType.FIRST_COMPATIBLE_FOUND
+                )
+                camera.prepareVideo(
+                    s.resolution.size.width,
+                    s.resolution.size.height,
+                    rtspFps,
+                    targetBitrate,
+                    iFrameInterval,
+                    0
+                )
+            } else {
+                camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, rtspFps, targetBitrate, 0)
+            }
         } catch (e: Exception) {
             Log.e("AWA", "RTSP prepareVideo threw", e)
             false
         }
-        val audioOk = camera.prepareAudio()
-        Log.d("AWA", "RTSP prepareVideo=$videoOk prepareAudio=$audioOk")
+        Log.d("AWA", "RTSP video config: lowLat=$lowLat bitrate=$targetBitrate gop=${iFrameInterval}s ok=$videoOk")
+        val wantAudio = shouldStreamAudio()
+        val audioOk = if (wantAudio) {
+            try {
+                // AAC-LC, 48 kHz, mono, 128 kbps with hardware AEC & noise suppression
+                camera.prepareAudio(
+                    rtspAudioBitrate,
+                    rtspAudioSampleRate,
+                    false, // mono
+                    true,  // echoCanceler
+                    true   // noiseSuppressor
+                )
+            } catch (e: Exception) {
+                Log.e("AWA", "RTSP prepareAudio threw; continuing video-only", e)
+                false
+            }
+        } else {
+            false
+        }
+        rtspAudioPrepared = audioOk
+        camera.getStreamClient().setOnlyVideo(!audioOk)
+        Log.d("AWA", "RTSP prepareVideo=$videoOk wantAudio=$wantAudio prepareAudio=$audioOk onlyVideo=${!audioOk}")
 
         if (videoOk) {
+            StreamForegroundService.start(ctx, withMicrophone = audioOk)
+            if (audioOk) {
+                audioFocusController?.stop()
+                audioFocusController = AudioFocusController(ctx) { interrupted ->
+                    mainHandler.post {
+                        _audioInterrupted.value = interrupted
+                        applyAudioMuteState()
+                    }
+                }.also { it.start() }
+            }
             val flashAvailable = camera.cameraCharacteristics
                 .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
             val minExposure = runCatching { camera.minExposure }.getOrDefault(0)
@@ -855,8 +1100,9 @@ class CameraViewModel : ViewModel() {
                 rtspAppliedFpsRange = null
                 rtspSupportedFpsRanges = null
                 camera.startStream()
+                applyAudioMuteState()
                 rtspWakeRequested = false
-                Log.d("AWA", "RTSP server started on port $rtspPort")
+                Log.d("AWA", "RTSP server started on port $rtspPort (audio=$rtspAudioPrepared)")
                 if (!localPreviewPinned) {
                     scheduleRtspIdleStop(camera, activeRtspClients, RTSP_NO_VIEWER_TIMEOUT_MS)
                 }
@@ -1104,13 +1350,26 @@ class CameraViewModel : ViewModel() {
         rtspStartRunnable?.let { mainHandler.removeCallbacks(it) }
         rtspStartRunnable = null
         cancelRtspIdleStop()
+        audioFocusController?.stop()
+        audioFocusController = null
+        _audioInterrupted.value = false
+        rtspAudioPrepared = false
         val camera = rtspCamera
         rtspCamera = null
         runCatching { camera?.stopStream() }
             .onFailure { Log.e("AWA", "RTSP stream stop failed", it) }
         runCatching { camera?.stopCamera() }
             .onFailure { Log.e("AWA", "RTSP camera stop failed", it) }
-        if (camera != null) rtspStoppedAtMs = System.currentTimeMillis()
+        if (camera != null) {
+            rtspStoppedAtMs = System.currentTimeMillis()
+            appContext?.let { ctx ->
+                if (_backgroundStreamingEnabled.value && _isServerRunning.value) {
+                    StreamForegroundService.start(ctx, withMicrophone = shouldStreamAudio(), isStreaming = false)
+                } else {
+                    StreamForegroundService.stop(ctx)
+                }
+            }
+        }
         _isPreviewActive.value = false
     }
 
@@ -1320,6 +1579,7 @@ class CameraViewModel : ViewModel() {
                 return@addListener
             }
             mjpegCamera = camera
+            StreamForegroundService.start(ctx, withMicrophone = false)
             Log.d(
                 "AWA",
                 "Requested ${activeRes.label} | preview=${previewUseCase.resolutionInfo?.resolution} " +
@@ -1372,6 +1632,7 @@ class CameraViewModel : ViewModel() {
         mjpegCamera = null
         releaseHardwareJpeg()
         VideoStreamServer.latestFrame = null
+        appContext?.let { StreamForegroundService.stop(it) }
     }
 
     private fun releaseHardwareJpeg() {
