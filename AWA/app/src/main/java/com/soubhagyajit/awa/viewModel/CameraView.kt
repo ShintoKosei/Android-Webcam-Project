@@ -273,7 +273,6 @@ class CameraViewModel : ViewModel() {
 
     private var openGlView: OpenGlView? = null
     private val rtspPort = 8554
-    private val rtspBitrate = 16_000_000 // 16 Mbps default
     private val rtspAudioBitrate = 128_000 // 128 kbps AAC-LC
     private val rtspAudioSampleRate = 48_000 // 48 kHz mono
 
@@ -793,6 +792,25 @@ class CameraViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Bitrate for normal (non-low-latency) mode, scaled by resolution.
+     *
+     * This used to be a flat 16 Mbps whatever the size. At 720p30 that is
+     * 0.58 bits per pixel - roughly four times what the encoder can usefully
+     * spend - so the excess went onto the Wi-Fi link as queueing, which shows
+     * up as latency and stutter rather than as picture quality. 1080p keeps
+     * the full 16 Mbps because there it is only 0.26 bpp, i.e. actually useful.
+     */
+    private fun qualityBitrateFor(size: Size): Int {
+        val pixels = size.width * size.height
+        return when {
+            pixels >= 3840 * 2160 -> 20_000_000
+            pixels >= 1920 * 1080 -> 16_000_000
+            pixels >= 1280 * 720 -> 8_000_000
+            else -> 4_000_000
+        }
+    }
+
     // --- Unified start/stop ---
     fun toggleServer() {
         if (_isServerRunning.value) {
@@ -1011,7 +1029,8 @@ class CameraViewModel : ViewModel() {
         // user's choice here — the low-latency path used to hard-code 30 fps,
         // which silently capped every 60 fps stream at half the rate.
         val rtspFps = s.targetFps.takeIf { it > 0 } ?: 30
-        val targetBitrate = if (lowLat) lowLatencyBitrateFor(s.resolution.size) else rtspBitrate
+        val targetBitrate =
+            if (lowLat) lowLatencyBitrateFor(s.resolution.size) else qualityBitrateFor(s.resolution.size)
         val iFrameInterval = if (lowLat) 1 else 2
         val videoOk = try {
             // Always prefer the SoC's H.264 block. RootEncoder's default is
@@ -1400,9 +1419,17 @@ class CameraViewModel : ViewModel() {
         if (rtspCamera == null) return
         Log.d("AWA", "Restarting RTSP camera — reason: $reason")
 
+        // Every caller of this happens with a viewer attached: the mic was
+        // toggled, low-latency mode flipped, resolution or frame rate changed.
+        // The old code released the camera and fell back to the wake listener,
+        // which parks a bare ServerSocket on 8554 and accepts exactly one
+        // connection before closing it - so the client's reconnect was eaten,
+        // it failed, waited a second, and only the second attempt got a stream.
+        // That is a 1-2 s dead gap for a settings change that should just work.
+        // Coming back on our own means the client's first reconnect succeeds.
         stopRtspCamera()
-        rtspWakeRequested = false
-        startRtspWakeListener()
+        rtspWakeRequested = true
+        scheduleRtspCameraStart()
     }
 
     // --- MJPEG (CameraX) pipeline ---
