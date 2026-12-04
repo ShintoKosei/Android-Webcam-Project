@@ -95,7 +95,13 @@ class StreamForegroundService : Service() {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AWA:StreamWakeLock").apply {
                     setReferenceCounted(false)
-                    acquire(4 * 60 * 60 * 1000L) // 4-hour safety cap
+                    // No timeout: this is a foreground service with a visible,
+                    // ongoing notification, so the user can always see it and
+                    // stop it. The old 4-hour cap expired silently, and a stream
+                    // left running overnight simply stopped when the screen went
+                    // off. The lock is released in onDestroy() and by the Stop
+                    // action, and the process dying releases it regardless.
+                    acquire()
                 }
             }.onFailure { Log.w(TAG, "Could not acquire PartialWakeLock", it) }
         }
