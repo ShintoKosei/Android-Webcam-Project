@@ -1206,6 +1206,11 @@ fn open_rtsp_stream(
         opts.set("analyzeduration", "500000");
         opts.set("probesize", "32768");
         opts.set("max_delay", "0");
+        // Nagle would sit on the small RTSP interleaved packets — audio frames
+        // and control messages — for up to 40 ms waiting for company. A live
+        // feed has nothing to gain from coalescing them, and the video packets
+        // are already far larger than any MSS.
+        opts.set("tcp_nodelay", "1");
     }
 
     let open_started = Instant::now();
