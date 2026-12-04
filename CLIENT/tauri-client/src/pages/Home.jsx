@@ -867,7 +867,7 @@ function Home() {
     syncFeedDemand();
     const timer = setInterval(syncFeedDemand, 400);
     return () => { disposed = true; clearInterval(timer); };
-  }, [isConnected, vc, previewActive, audioEnabled, config?.source]);
+  }, [isConnected, vc, previewActive, audioEnabled]);
 
   const handleGetDevices = async () => {
     setDevicesLoading(true);
