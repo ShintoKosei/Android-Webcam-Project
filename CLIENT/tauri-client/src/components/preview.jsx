@@ -11,6 +11,9 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
   const rotationRef = useRef(rotation);
   const hasReportedFrameRef = useRef(false);
   const hasLiveFrameRef = useRef(false);
+  // When the last frame was painted. A frozen canvas would otherwise keep
+  // hiding the placeholder forever, because `hasLiveFrame` only ever goes true.
+  const lastFrameAtRef = useRef(0);
   const [hasLiveFrame, setHasLiveFrame] = useState(false);
 
   useEffect(() => {
@@ -26,10 +29,25 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
     onFrameReceivedRef.current = onFrameReceived;
     if (!showPreview) {
       hasLiveFrameRef.current = false;
+      lastFrameAtRef.current = 0;
       setHasLiveFrame(false);
       hasReportedFrameRef.current = false;
     }
   }, [showPreview, onFrameReceived]);
+
+  // A picture that stopped arriving is not a live preview. Without this the
+  // canvas would keep showing the last frame (or a blank one) and the
+  // placeholder — the only thing that explains the state — would stay hidden.
+  useEffect(() => {
+    if (!showPreview || !hasLiveFrame) return;
+    const timer = setInterval(() => {
+      if (Date.now() - lastFrameAtRef.current > 3000) {
+        hasLiveFrameRef.current = false;
+        setHasLiveFrame(false);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [showPreview, hasLiveFrame]);
 
   useEffect(() => {
     if (!feedActive) {
@@ -75,33 +93,39 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
                 const quarterTurn = rotation === 90 || rotation === 270;
                 const targetW = quarterTurn ? bitmap.height : bitmap.width;
                 const targetH = quarterTurn ? bitmap.width : bitmap.height;
-                if (canvas.width !== targetW || canvas.height !== targetH) {
-                  canvas.width = targetW;
-                  canvas.height = targetH;
-                }
-                if (cachedCanvas !== canvas) {
-                  cachedCanvas = canvas;
-                  cachedCtx = canvas.getContext("2d", { alpha: false });
-                }
-                if (cachedCtx) {
-                  if (rotation === 90) {
-                    // (x, y) -> (targetW - y, x): clockwise.
-                    cachedCtx.setTransform(0, 1, -1, 0, targetW, 0);
-                  } else if (rotation === 270) {
-                    // (x, y) -> (y, targetH - x): counter-clockwise.
-                    cachedCtx.setTransform(0, -1, 1, 0, 0, targetH);
-                  } else {
-                    cachedCtx.setTransform(1, 0, 0, 1, 0, 0);
+                // A degenerate bitmap would size the canvas to nothing, which
+                // looks exactly like "no picture at all" once the placeholder
+                // is out of the way. Keep the placeholder in that case.
+                if (targetW > 0 && targetH > 0) {
+                  if (canvas.width !== targetW || canvas.height !== targetH) {
+                    canvas.width = targetW;
+                    canvas.height = targetH;
                   }
-                  cachedCtx.drawImage(bitmap, 0, 0);
-                }
-                if (!hasLiveFrameRef.current) {
-                  hasLiveFrameRef.current = true;
-                  setHasLiveFrame(true);
-                }
-                if (!hasReportedFrameRef.current) {
-                  hasReportedFrameRef.current = true;
-                  onFrameReceivedRef.current?.();
+                  if (cachedCanvas !== canvas) {
+                    cachedCanvas = canvas;
+                    cachedCtx = canvas.getContext("2d", { alpha: false });
+                  }
+                  if (cachedCtx) {
+                    if (rotation === 90) {
+                      // (x, y) -> (targetW - y, x): clockwise.
+                      cachedCtx.setTransform(0, 1, -1, 0, targetW, 0);
+                    } else if (rotation === 270) {
+                      // (x, y) -> (y, targetH - x): counter-clockwise.
+                      cachedCtx.setTransform(0, -1, 1, 0, 0, targetH);
+                    } else {
+                      cachedCtx.setTransform(1, 0, 0, 1, 0, 0);
+                    }
+                    cachedCtx.drawImage(bitmap, 0, 0);
+                  }
+                  lastFrameAtRef.current = Date.now();
+                  if (!hasLiveFrameRef.current) {
+                    hasLiveFrameRef.current = true;
+                    setHasLiveFrame(true);
+                  }
+                  if (!hasReportedFrameRef.current) {
+                    hasReportedFrameRef.current = true;
+                    onFrameReceivedRef.current?.();
+                  }
                 }
               }
             }
@@ -182,15 +206,11 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
       id="videoStreamDiv"
       className={`${showPreview || cameraEnabled || previewExpired ? "flex" : "hidden"} relative w-full h-full items-center justify-center`}
     >
-      <canvas
-        ref={videoRef}
-        id="videoStream"
-        className={`${showPreview && hasLiveFrame ? "block" : "hidden"} max-w-full max-h-full rounded-2xl border border-slate-700/50 video-glow object-contain transition-all duration-500`}
-        style={{ transform: `scale(${flipH ? -1 : 1}, ${flipV ? -1 : 1})` }}
-        aria-label={t("preview.aria")}
-      />
-      {(!showPreview || !hasLiveFrame) && (
-        <div className="absolute inset-0 flex items-center justify-center rounded-2xl border border-slate-700/50 bg-[#181818]">
+      {/* Always mounted, and painted underneath the canvas. If the canvas is
+          ever zero-sized or never painted, the reason stays on screen instead
+          of leaving an unexplained black rectangle. */}
+      <div className="absolute inset-0 flex items-center justify-center rounded-2xl border border-slate-700/50 bg-[#181818]">
+        {!(showPreview && hasLiveFrame) && (
           <div className="w-4/5 bg-[#1b1f2b] px-6 py-5 text-center">
             <div className="text-lg font-medium text-slate-200 sm:text-2xl">
               {placeholderTitle}
@@ -201,8 +221,15 @@ export default function Preview({ phoneConnected, feedActive, cameraEnabled, cam
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </div>
+      <canvas
+        ref={videoRef}
+        id="videoStream"
+        className={`${showPreview && hasLiveFrame ? "relative z-10 block" : "hidden"} max-w-full max-h-full rounded-2xl border border-slate-700/50 video-glow object-contain transition-all duration-500`}
+        style={{ transform: `scale(${flipH ? -1 : 1}, ${flipV ? -1 : 1})` }}
+        aria-label={t("preview.aria")}
+      />
     </div>
   );
 }
