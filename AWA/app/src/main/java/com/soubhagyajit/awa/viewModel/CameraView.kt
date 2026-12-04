@@ -184,6 +184,21 @@ class CameraViewModel : ViewModel() {
     // Scratch rows for the NV21 conversion, grown on demand (analyzer thread only).
     private var uvScratchU = ByteArray(0)
     private var uvScratchV = ByteArray(0)
+    // The NV21 frame itself, reused between frames (analyzer thread only).
+    //
+    // Nothing downstream keeps the NV21 buffer: encodeJpeg() hands it to
+    // YuvImage.compressToJpeg() or to the MediaCodec input buffer, both of which
+    // read it synchronously, and what gets published (currentFrame /
+    // VideoStreamServer.latestFrame) is the JPEG, a separate array. So the
+    // conversion can write into one buffer forever instead of allocating
+    // 1.4 MB at 720p / 3.1 MB at 1080p on every single frame - at 30 fps that
+    // was 42-93 MB/s of pure garbage for the collector to keep up with.
+    private var nv21Scratch = ByteArray(0)
+    private var correctedScratch = ByteArray(0)
+    // Same idea for the stretch-correction path's per-frame helpers.
+    private var correctedRowBuf = ByteArray(0)
+    private var correctedSrcX = IntArray(0)
+    private var correctedSrcUx = IntArray(0)
     // MediaCodec JPEG encoder; null while unused or when the device has none.
     // Only touched on the analyzer thread, except for release().
     private var hardwareJpeg: HardwareJpegEncoder? = null
@@ -999,14 +1014,21 @@ class CameraViewModel : ViewModel() {
         val targetBitrate = if (lowLat) lowLatencyBitrateFor(s.resolution.size) else rtspBitrate
         val iFrameInterval = if (lowLat) 1 else 2
         val videoOk = try {
+            // Always prefer the SoC's H.264 block. RootEncoder's default is
+            // FIRST_COMPATIBLE_FOUND, which hands back whichever encoder the
+            // codec list happens to list first - on some devices that is the
+            // software one, and a software 720p30 H.264 encode is the single
+            // most expensive thing this app can do. The fallback argument keeps
+            // devices without a hardware encoder working exactly as before.
+            //
+            // Note: avoid raw AVCProfileBaseline (profile 66 without constrained
+            // flag), which Windows D3D11VA hardware decoders reject.
+            camera.forceCodecType(
+                CodecUtil.CodecType.HARDWARE,
+                CodecUtil.CodecType.FIRST_COMPATIBLE_FOUND
+            )
             if (lowLat) {
-                // Force hardware H.264 encoder, 1s GOP, and capped bitrate to avoid
-                // Wi-Fi/TCP bufferbloat. Note: avoid raw AVCProfileBaseline (profile 66
-                // without constrained flag), which Windows D3D11VA hardware decoders reject.
-                camera.forceCodecType(
-                    CodecUtil.CodecType.HARDWARE,
-                    CodecUtil.CodecType.FIRST_COMPATIBLE_FOUND
-                )
+                // 1s GOP and a capped bitrate to avoid Wi-Fi/TCP bufferbloat.
                 camera.prepareVideo(
                     s.resolution.size.width,
                     s.resolution.size.height,
@@ -1016,6 +1038,7 @@ class CameraViewModel : ViewModel() {
                     0
                 )
             } else {
+                // 0 = no rotation; RootEncoder keeps its own GOP default here.
                 camera.prepareVideo(s.resolution.size.width, s.resolution.size.height, rtspFps, targetBitrate, 0)
             }
         } catch (e: Exception) {
@@ -1705,13 +1728,23 @@ class CameraViewModel : ViewModel() {
                 usingHardwareJpeg = true
                 return encoded
             }
-            // A working JPEG block answers in a couple of milliseconds, so a
-            // miss here means this instance is not viable. Drop it and encode
-            // this frame in software rather than lose the frame.
-            Log.i("AWA", "Hardware JPEG encoder failed; back to software")
-            hardware.release()
-            hardwareJpeg = null
-            hardwareJpegUnsupported = true
+            if (!hardware.usable) {
+                // The codec itself is gone (bad size, configure failure, or a
+                // run of misses): stop trying and stay on software.
+                Log.i("AWA", "Hardware JPEG encoder failed; back to software")
+                hardwareJpeg = null
+                hardwareJpegUnsupported = true
+            } else {
+                // One missed frame is scheduling noise, not a broken encoder.
+                // Encoding this frame in software and trying hardware again on
+                // the next one keeps the fast path alive; disabling it here is
+                // what used to turn a single hiccup into ~19 ms per frame.
+                Log.d(
+                    "AWA",
+                    "Hardware JPEG missed this frame (${HardwareJpegEncoder.lastFailure}); " +
+                            "encoding it in software"
+                )
+            }
         }
 
         usingHardwareJpeg = false
@@ -1729,7 +1762,15 @@ class CameraViewModel : ViewModel() {
         val height = image.height
         val ySize = width * height
         val uvSize = width * height / 2
-        val nv21 = ByteArray(ySize + uvSize)
+        // Reused across frames; see nv21Scratch. A buffer left over from a larger
+        // resolution is fine - every consumer reads only the first
+        // width*height*3/2 bytes.
+        val needed = ySize + uvSize
+        val nv21 = if (nv21Scratch.size >= needed) {
+            nv21Scratch
+        } else {
+            ByteArray(needed).also { nv21Scratch = it }
+        }
 
         val yBuffer = image.planes[0].buffer
         val uBuffer = image.planes[1].buffer
@@ -1824,7 +1865,12 @@ class CameraViewModel : ViewModel() {
         val width = image.width
         val height = image.height
         val ySize = width * height
-        val nv21 = ByteArray(ySize + width * height / 2)
+        val needed = ySize + width * height / 2
+        val nv21 = if (correctedScratch.size >= needed) {
+            correctedScratch
+        } else {
+            ByteArray(needed).also { correctedScratch = it }
+        }
 
         val yBuffer = image.planes[0].buffer
         val uBuffer = image.planes[1].buffer
@@ -1840,10 +1886,16 @@ class CameraViewModel : ViewModel() {
         val cropW = width / colZoom
         val cropLeft = (width - cropW) / 2f
 
-        val srcX = IntArray(width) { x ->
-            (cropLeft + (x + 0.5f) * cropW / width).toInt().coerceIn(0, width - 1)
+        // All four of these used to be allocated per frame, on a path that runs
+        // at 30 fps. They depend only on the frame size, which the encoder's
+        // matches() check already pins.
+        if (correctedSrcX.size != width) correctedSrcX = IntArray(width)
+        val srcX = correctedSrcX
+        for (x in 0 until width) {
+            srcX[x] = (cropLeft + (x + 0.5f) * cropW / width).toInt().coerceIn(0, width - 1)
         }
-        val rowBuf = ByteArray(width)
+        if (correctedRowBuf.size < width) correctedRowBuf = ByteArray(width)
+        val rowBuf = correctedRowBuf
         var out = 0
         for (y in 0 until height) {
             val srcY = (cropTop + (y + 0.5f) * cropH / height).toInt().coerceIn(0, height - 1)
@@ -1859,8 +1911,12 @@ class CameraViewModel : ViewModel() {
 
         val uvHeight = height / 2
         val uvWidth = width / 2
-        val srcUx = IntArray(uvWidth) { x ->
-            ((cropLeft / 2f) + (x + 0.5f) * (cropW / 2f) / uvWidth).toInt().coerceIn(0, uvWidth - 1)
+        if (correctedSrcUx.size != uvWidth) correctedSrcUx = IntArray(uvWidth)
+        val srcUx = correctedSrcUx
+        for (x in 0 until uvWidth) {
+            srcUx[x] = ((cropLeft / 2f) + (x + 0.5f) * (cropW / 2f) / uvWidth)
+                .toInt()
+                .coerceIn(0, uvWidth - 1)
         }
         for (row in 0 until uvHeight) {
             val srcRow = ((cropTop / 2f) + (row + 0.5f) * (cropH / 2f) / uvHeight).toInt().coerceIn(0, uvHeight - 1)
